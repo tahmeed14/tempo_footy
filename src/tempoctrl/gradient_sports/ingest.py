@@ -326,7 +326,10 @@ def resolve_tracking_paths(
     match_id: int | str,
     raw_path: str | Path | None = None,
 ) -> tuple[Path, Path]:
-    """Return the raw and staged paths for one tracking match."""
+    """Resolve tracking paths and reject conflicting numeric filenames.
+
+    Nonnumeric custom filenames are allowed; staging validates content.
+    """
     resolved_raw_path = (
         Path(raw_path)
         if raw_path is not None
@@ -335,7 +338,47 @@ def resolve_tracking_paths(
     staged_path = Path(
         f"data/staged/gradient_sports/tracking/{match_id}.parquet"
     )
+    try:
+        filename_id = int(resolved_raw_path.name.removesuffix(".jsonl.bz2"))
+    except ValueError:
+        pass
+    else:
+        if filename_id != int(match_id):
+            raise ValueError(
+                "Raw tracking filename match ID mismatch: "
+                f"expected {match_id}, "
+                f"found {filename_id} in {resolved_raw_path}"
+            )
     return resolved_raw_path, staged_path
+
+
+def _validate_tracking_match_id(
+    df_tracking: pl.LazyFrame,
+    match_id: int | str,
+    source_path: Path,
+) -> None:
+    """Require known tracking IDs to identify the requested match.
+
+    Allow null rows and integer, whole-number float, or canonical String
+    IDs. Require at least one known ID, preserving source values/dtypes.
+    """
+    expected_id = int(match_id)
+    schema = df_tracking.collect_schema()
+    if "gameRefId" not in schema:
+        raise ValueError(f"Tracking data is missing gameRefId: {source_path}")
+    dtype = schema["gameRefId"]
+    if not (dtype.is_integer() or dtype.is_float() or dtype == pl.String):
+        raise ValueError(f"Invalid tracking gameRefId dtype in {source_path}")
+    known_ids = (
+        df_tracking.select(pl.col("gameRefId").drop_nulls().unique())
+        .collect().get_column("gameRefId").to_list()
+    )
+    expected_value = str(expected_id) if dtype == pl.String else expected_id
+    if len(known_ids) != 1 or known_ids[0] != expected_value:
+        raise ValueError(
+            f"Tracking match ID mismatch: expected {expected_id}, "
+            f"found {known_ids} in {source_path}"
+        )
 
 
 def tracking_stage_is_current(
@@ -344,7 +387,7 @@ def tracking_stage_is_current(
     *,
     raw_path: str | Path | None = None,
 ) -> bool:
-    """Return whether an existing staged file can be reused."""
+    """Reuse a current stage only when its known match IDs agree."""
     resolved_raw_path, staged_path = resolve_tracking_paths(
         match_id,
         raw_path,
@@ -354,11 +397,20 @@ def tracking_stage_is_current(
             f"Raw tracking file not found: {resolved_raw_path}"
         )
 
-    return (
+    is_current = (
         staged_path.is_file()
         and staged_path.stat().st_mtime >= resolved_raw_path.stat().st_mtime
         and not overwrite
     )
+    if not is_current:
+        return False
+    try:
+        _validate_tracking_match_id(
+            pl.scan_parquet(staged_path), match_id, staged_path
+        )
+    except ValueError:
+        return False
+    return True
 
 
 def stage_tracking(
@@ -367,7 +419,12 @@ def stage_tracking(
     *,
     raw_path: str | Path | None = None,
 ) -> Path:
-    """Stage one raw tracking file and return its parquet path."""
+    """Stage tracking after validating known gameRefId values.
+
+    Allow null rows and whole-number Float64 IDs used by the provider.
+    Reject conflicting numeric filenames and invalid source match IDs
+    before writing. Cached stages with wrong IDs require restaging.
+    """
     resolved_raw_path, staged_path = resolve_tracking_paths(
         match_id,
         raw_path,
@@ -380,15 +437,14 @@ def stage_tracking(
     ):
         return staged_path
 
-    staged_path.parent.mkdir(parents=True, exist_ok=True)
-
     with bz2.open(resolved_raw_path, "rb") as file:
-        (
-            pl.scan_ndjson(
-                file,
-                infer_schema_length=10_000,
-            ).sink_parquet(staged_path)
+        df_tracking = pl.scan_ndjson(
+            file,
+            infer_schema_length=10_000,
         )
+        _validate_tracking_match_id(df_tracking, match_id, resolved_raw_path)
+        staged_path.parent.mkdir(parents=True, exist_ok=True)
+        df_tracking.sink_parquet(staged_path)
 
     return staged_path
 
