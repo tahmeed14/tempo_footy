@@ -5,7 +5,9 @@ Run from the repository root:
         apps/possession_viewer.py
 """
 
+import math
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 
@@ -14,6 +16,31 @@ from tempoctrl.gradient_sports.viewer_data import load_possession_index
 from tempoctrl.visualize.player_possession import visualize_player_possession
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+
+def _format_metric(value: float | None, unit: str) -> str:
+    """Format a nonnegative finite measurement with its unit."""
+    if value is None or not math.isfinite(value) or value < 0:
+        return "unavailable"
+    return f"{value:.2f} {unit}"
+
+
+def _possession_label(row: dict[str, Any]) -> str:
+    """Describe a possession with tempo and its measured duration."""
+    elapsed_frames = row.get("elapsed_frames")
+    frame_rate = row.get("frame_rate")
+    duration = None
+    if (elapsed_frames is not None and frame_rate is not None
+            and math.isfinite(frame_rate) and frame_rate > 0):
+        duration = elapsed_frames / frame_rate
+    tempo_text = _format_metric(row.get("ball_speed_tempo_player"), "m/s")
+    duration_text = _format_metric(duration, "s")
+    return (
+        f"Game {row['game_id']} vs {row['opponent_team']} | "
+        f"{row['formattedgameclock'] or 'Clock unavailable'} | "
+        f"frames {row['start_frame']}–{row['end_frame']} | "
+        f"Tempo {tempo_text} | Measured duration {duration_text}"
+    )
 
 
 def main() -> None:
@@ -93,12 +120,7 @@ def main() -> None:
         if opponent != "All opponents":
             selected = selected.filter(pl.col("opponent_team") == opponent)
         rows = selected.to_dicts()
-        labels = [
-            f"Game {row['game_id']} vs {row['opponent_team']} | "
-            f"{row['formattedgameclock'] or 'Clock unavailable'} | "
-            f"frames {row['start_frame']}–{row['end_frame']}"
-            for row in rows
-        ]
+        labels = [_possession_label(row) for row in rows]
         choice = st.selectbox(
             f"Possession ({len(rows)} available)", range(len(rows)),
             format_func=lambda value: labels[value],

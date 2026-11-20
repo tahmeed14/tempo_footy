@@ -22,6 +22,11 @@ you to enter a directory.
 
 Select **Player Name**, **Opponent Team**, and a possession. Use Play/Pause,
 the previous/next frame buttons, the frame slider, and playback speed.
+Each possession option includes tempo in m/s and **Measured duration** in
+seconds, both rounded to two decimal places. Measured duration is
+`elapsed_frames / frame_rate`: the time contributing to the tempo
+calculation. It can differ from the full start-to-end frame duration.
+Missing or invalid metrics display as unavailable.
 Every available tracking frame is included; gaps retain their elapsed time.
 Download a standalone interactive HTML file to share or reopen offline.
 The frame status line also shows **Possession ball-speed tempo** in m/s,

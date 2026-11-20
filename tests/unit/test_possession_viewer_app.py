@@ -1,6 +1,7 @@
 """Check configurable viewer paths using external synthetic datasets."""
 
 from pathlib import Path
+import runpy
 
 import polars as pl
 import pytest
@@ -28,6 +29,7 @@ def _write_dataset(data_dir: Path, game_id: int, name: str) -> None:
         "match_team_player_possession_id": [possession_id],
         "start_frame": [10], "end_frame": [11], "frame_rate": [25.0],
         "ball_speed_tempo_player": [game_id + 0.25],
+        "elapsed_frames": [1.0],
     }).write_parquet(analysis / "player_possessions.parquet")
     pl.DataFrame({
         "game_id": [game_id],
@@ -83,7 +85,8 @@ def test_external_directory_switch_updates_catalogue_and_tracking(
     assert not app.exception and not app.error
     assert app.sidebar.selectbox[0].options == ["First Player (Home)"]
     assert app.selectbox[0].options == [
-        "Game 7 vs Away | 00:01 | frames 10–11"
+        "Game 7 vs Away | 00:01 | frames 10–11 | "
+        "Tempo 7.25 m/s | Measured duration 0.04 s"
     ]
     assert any("2 available frames" in item.value for item in app.caption)
     assert '"ball_speed_tempo": 7.25' in app.get("iframe")[0].proto.srcdoc
@@ -92,7 +95,8 @@ def test_external_directory_switch_updates_catalogue_and_tracking(
     assert app.sidebar.selectbox[0].options == ["Second Player (Home)"]
     assert '"ball_speed_tempo": 8.25' in app.get("iframe")[0].proto.srcdoc
     assert app.selectbox[0].options == [
-        "Game 8 vs Away | 00:01 | frames 10–11"
+        "Game 8 vs Away | 00:01 | frames 10–11 | "
+        "Tempo 8.25 m/s | Measured duration 0.04 s"
     ]
 
 
@@ -118,3 +122,34 @@ def test_invalid_or_blank_directory_is_reported(tmp_path: Path) -> None:
     app.sidebar.text_input[0].set_value("  ").run()
     assert not app.exception and not app.error
     assert app.info[0].value == "Enter a data directory to browse possessions."
+
+
+@pytest.mark.parametrize("tempo, frames, fps, expected", [
+    (7.256, 75.0, 25.0, "Tempo 7.26 m/s | Measured duration 3.00 s"),
+    (None, None, 25.0, "Tempo unavailable | Measured duration unavailable"),
+    (float("nan"), float("inf"), 25.0,
+     "Tempo unavailable | Measured duration unavailable"),
+    (0.0, 0.0, 25.0, "Tempo 0.00 m/s | Measured duration 0.00 s"),
+    (7.25, 75.0, 0.0, "Tempo 7.25 m/s | Measured duration unavailable"),
+])
+def test_dropdown_uses_measured_duration(
+    tempo: float | None, frames: float | None, fps: float, expected: str,
+) -> None:
+    """Distinguish measured duration from the full possession frame span.
+
+    Input: a catalogue-row dictionary, not a DataFrame, with frames
+    10–210. At 25 FPS the span is eight seconds, but 75 measured frames
+    represent three seconds. Other cases cover missing, nonfinite or
+    zero measurements and an invalid FPS.
+    Expected: retain match/clock/frames, append rounded tempo and measured
+    duration, and label unavailable metrics without dividing by zero.
+    Guards against: substituting full span for the tempo denominator,
+    showing missing measurements as zero and dropping existing labels.
+    """
+    label = runpy.run_path(str(APP_PATH))["_possession_label"]({
+        "game_id": 7, "opponent_team": "Away",
+        "formattedgameclock": "00:01", "start_frame": 10,
+        "end_frame": 210, "frame_rate": fps, "elapsed_frames": frames,
+        "ball_speed_tempo_player": tempo,
+    })
+    assert label == f"Game 7 vs Away | 00:01 | frames 10–210 | {expected}"
