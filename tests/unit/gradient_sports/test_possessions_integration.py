@@ -1,10 +1,18 @@
 """Test Gradient Sports possession transformations."""
 
+from pathlib import Path
+
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
 from tempoctrl.gradient_sports import possessions_transform
+from tempoctrl.gradient_sports.possessions_load import (
+    FRAME_LEVEL_ORDER,
+    possessions_load,
+)
 from tempoctrl.gradient_sports.possessions_transform import (
+    POSSESSION_CONFLICT_COLUMN,
     transform_possessions,
 )
 
@@ -526,3 +534,92 @@ def test_rejects_missing_required_columns() -> None:
 
     with pytest.raises(ValueError, match="Missing possession columns"):
         transform_possessions(frames, frame_rate=29.97)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflict_flags_survive_transforms_and_publication(
+    tmp_path: Path,
+    reverse: bool,
+) -> None:
+    """Preserve conflicts through the real possession loader and writer.
+
+    Starting datasets:
+        Twelve integrated rows include a successful passer, conflicting
+        team/player IDs at frame 3, later unseeded observations, and a
+        new successful delivery ending at frame 10. A fixture supplies
+        unique attacking directions for both teams.
+
+    Expected:
+        Publish all three outputs. Frame output has FRAME_LEVEL_ORDER,
+        twelve original rows and one synthetic endpoint at frame 10.
+        All source annotations survive, the three conflict rows are
+        flagged, and ambiguous rows retain null derived IDs. No endpoint
+        appears at or across the conflict; the valid new endpoint has a
+        false conflict flag. Input reversal gives the same ownership.
+
+    Guards against:
+        Lost diagnostic columns, stale delivery history, synthetic rows
+        created from arbitrary conflict winners, and dropped records.
+        Exercises scanning, filling, propagation, synthetic endpoints,
+        interpolation, movement metrics, aggregation, and publication.
+    """
+    source = _tracking_frames({
+        "game_id": [1] * 12,
+        "period": [1] * 12,
+        "framenum": [1, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10],
+        "game_event_id": [1] * 12,
+        "player_id": list(range(1, 13)),
+        "event_number": list(range(1, 13)),
+        "possession_event_id": [10] * 12,
+        "formattedgameclock": ["00:01"] * 12,
+        "match_team_possession_id": [
+            "team_1", None, "team_1", "team_2", None, None,
+            "team_1", None, "team_1", "team_1", None, "team_1",
+        ],
+        "match_team_player_possession_id": [
+            "P", None, "P", "Q", None, None,
+            "P", None, "R", "R", None, "C",
+        ],
+        "possession_event_type": ["PA"] * 12,
+        "successful_pass_or_cross": [
+            True, None, True, True, None, None,
+            False, None, False, True, None, False,
+        ],
+    }).collect()
+    incoming = source.reverse() if reverse else source
+    input_path = tmp_path / "1.parquet"
+    incoming.write_parquet(input_path)
+
+    paths = possessions_load(
+        input_path, "frames.parquet", output_dir=tmp_path / "analysis",
+        frame_rate={1: 25.0},
+    )
+
+    assert len(paths) == 3
+    assert all(path.is_file() for path in paths)
+    result = pl.read_parquet(paths[0])
+    assert result.columns == list(FRAME_LEVEL_ORDER)
+    assert result.height == 13
+    assert result.schema[POSSESSION_CONFLICT_COLUMN] == pl.Boolean
+    assert result[POSSESSION_CONFLICT_COLUMN].sum() == 3
+    assert result[POSSESSION_CONFLICT_COLUMN].null_count() == 0
+    synthetic = result.filter("is_synthetic_pass_end")
+    assert synthetic.select(
+        "framenum", "dev_match_team_player_possession_id",
+        POSSESSION_CONFLICT_COLUMN,
+    ).rows() == [(10, "R", False)]
+    originals = result.filter(~pl.col("is_synthetic_pass_end"))
+    source_columns = [
+        "framenum", "match_team_possession_id",
+        "match_team_player_possession_id", "player_id",
+    ]
+    assert_frame_equal(
+        originals.select(source_columns).sort("player_id"),
+        source.select(source_columns).sort("player_id"),
+    )
+    assert originals.sort("player_id")[
+        "dev_match_team_player_possession_id"
+    ].to_list() == [
+        "P", "P", "P", "Q", None, None,
+        "P", None, "R", "R", "R", "C",
+    ]

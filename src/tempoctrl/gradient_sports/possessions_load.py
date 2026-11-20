@@ -11,6 +11,7 @@ import polars as pl
 from tempoctrl.gradient_sports.frame_rates import FrameRateSpec
 from tempoctrl.gradient_sports.ingest import scan_processed_files
 from tempoctrl.gradient_sports.possessions_transform import (
+    POSSESSION_CONFLICT_COLUMN,
     transform_possessions,
 )
 from tempoctrl.gradient_sports.tempo_metrics import (
@@ -34,6 +35,7 @@ FRAME_LEVEL_ORDER = (
     "framenum",
     "formattedgameclock",
     "is_synthetic_pass_end",
+    POSSESSION_CONFLICT_COLUMN,
     "pitch_third",
     "balls_smooth",
     "delta_x",

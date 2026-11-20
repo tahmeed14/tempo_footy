@@ -44,6 +44,8 @@ ATTACKING_DIRECTION_COLUMNS = (
 
 _CURRENT_POSSESSION_COLUMN = "__current_player_possession_id"
 _SUCCESSFUL_DELIVERY_COLUMN = "__successful_delivery_possession_id"
+_POSSESSION_SEGMENT_COLUMN = "__possession_segment"
+POSSESSION_CONFLICT_COLUMN = "has_possession_conflict"
 SYNTHETIC_PASS_END_COLUMN = "is_synthetic_pass_end"
 
 PITCH_LENGTH_METERS = 105.0
@@ -69,11 +71,15 @@ def validate_possession_columns(df_in: pl.LazyFrame) -> pl.LazyFrame:
     return df_in
 
 
-def _bounded_possession_id(poss_col: str) -> pl.Expr:
-    """Build an expression that fills bounded IDs within each game."""
+def _bounded_possession_id(
+    poss_col: str,
+    *,
+    partition_columns: Sequence[str] = ("game_id",),
+) -> pl.Expr:
+    """Fill matching bounds within each game and optional segment."""
     possession_id = pl.col(poss_col)
-    previous_id = possession_id.forward_fill().over("game_id")
-    next_id = possession_id.backward_fill().over("game_id")
+    previous_id = possession_id.forward_fill().over(partition_columns)
+    next_id = possession_id.backward_fill().over(partition_columns)
     return (
         pl.when(previous_id == next_id)
         .then(previous_id)
@@ -93,35 +99,64 @@ def fill_bounded_possessions_id(
     are written to columns prefixed with ``dev_``. Multiple columns are
     accepted so callers can sort the input only once. Duplicate rows for
     a frame share their single non-null possession annotation.
+
+    If any requested column has conflicting non-null IDs at a frame,
+    mark all its rows with ``has_possession_conflict``. Preserve each
+    existing ID, leave missing IDs unassigned, and prevent fills across
+    that frame. Team and player conflicts share this boundary so missing
+    IDs cannot be combined into an unsupported team/player pair.
     """
     possession_columns = (poss_col,) if isinstance(poss_col, str) else poss_col
     frame_columns = {
         column: f"__frame_{column}" for column in possession_columns
     }
     return (
-        df.sort(SORT_COLUMNS)
+        df.sort(SORT_COLUMNS, maintain_order=True)
         .with_columns(
+            pl.any_horizontal(
+                pl.col(column).drop_nulls().n_unique().over(SORT_COLUMNS) > 1
+                for column in possession_columns
+            ).alias(POSSESSION_CONFLICT_COLUMN)
+        )
+        .with_columns(
+            pl.col(POSSESSION_CONFLICT_COLUMN)
+            .cast(pl.UInt32)
+            .cum_sum()
+            .over("game_id")
+            .alias(_POSSESSION_SEGMENT_COLUMN),
             *(
-                pl.col(column)
-                .drop_nulls()
-                .first()
-                .over(SORT_COLUMNS)
+                pl.when(~pl.col(POSSESSION_CONFLICT_COLUMN))
+                .then(pl.col(column).drop_nulls().first().over(SORT_COLUMNS))
                 .alias(frame_column)
                 for column, frame_column in frame_columns.items()
             )
         )
         .with_columns(
             *(
-                _bounded_possession_id(frame_column).alias(f"dev_{column}")
+                pl.coalesce(
+                    pl.col(column),
+                    pl.when(~pl.col(POSSESSION_CONFLICT_COLUMN)).then(
+                        _bounded_possession_id(
+                            frame_column,
+                            partition_columns=(
+                                "game_id", _POSSESSION_SEGMENT_COLUMN,
+                            ),
+                        )
+                    ),
+                ).alias(f"dev_{column}")
                 for column, frame_column in frame_columns.items()
             )
         )
-        .drop(*frame_columns.values())
+        .drop(*frame_columns.values(), _POSSESSION_SEGMENT_COLUMN)
     )
 
 
-def _successful_delivery_id(poss_col: str) -> pl.Expr:
-    """Track the latest successful delivery possession in each game."""
+def _successful_delivery_id(
+    poss_col: str,
+    *,
+    partition_columns: Sequence[str] = ("game_id",),
+) -> pl.Expr:
+    """Track the latest successful delivery within a game or segment."""
     possession_id = pl.col(poss_col)
     return (
         pl.when(
@@ -130,7 +165,7 @@ def _successful_delivery_id(poss_col: str) -> pl.Expr:
         )
         .then(possession_id)
         .forward_fill()
-        .over("game_id")
+        .over(partition_columns)
         .alias(_SUCCESSFUL_DELIVERY_COLUMN)
     )
 
@@ -143,10 +178,32 @@ def propagate_successful_delivery_possession(
     Existing bounded-gap fills are retained. An unbounded null receives
     the successful player's possession ID only while that ID remains the
     latest observed player possession in the game.
+    When conflict flags are present, conflicting frames cannot seed or
+    receive propagation and reset the delivery history for later rows.
     """
     possession_column = "match_team_player_possession_id"
     development_column = f"dev_{possession_column}"
     possession_id = pl.col(possession_column)
+    partition_columns = ("game_id",)
+    temporary_columns = [
+        _CURRENT_POSSESSION_COLUMN, _SUCCESSFUL_DELIVERY_COLUMN,
+    ]
+    if POSSESSION_CONFLICT_COLUMN in df_in.collect_schema():
+        df_in = df_in.with_columns(
+            pl.col(POSSESSION_CONFLICT_COLUMN)
+            .cast(pl.UInt32)
+            .cum_sum()
+            .over("game_id")
+            .alias(_POSSESSION_SEGMENT_COLUMN)
+        )
+        possession_id = pl.when(~pl.col(POSSESSION_CONFLICT_COLUMN)).then(
+            possession_id
+        )
+        partition_columns = ("game_id", _POSSESSION_SEGMENT_COLUMN)
+        temporary_columns.append(_POSSESSION_SEGMENT_COLUMN)
+    df_in = df_in.with_columns(
+        possession_id.alias(_CURRENT_POSSESSION_COLUMN)
+    )
     delivery_is_active = pl.col(_CURRENT_POSSESSION_COLUMN) == pl.col(
         _SUCCESSFUL_DELIVERY_COLUMN
     )
@@ -156,10 +213,13 @@ def propagate_successful_delivery_possession(
 
     return (
         df_in.with_columns(
-            possession_id.forward_fill()
-            .over("game_id")
+            pl.col(_CURRENT_POSSESSION_COLUMN).forward_fill()
+            .over(partition_columns)
             .alias(_CURRENT_POSSESSION_COLUMN),
-            _successful_delivery_id(possession_column),
+            _successful_delivery_id(
+                _CURRENT_POSSESSION_COLUMN,
+                partition_columns=partition_columns,
+            ),
         )
         .with_columns(
             pl.coalesce(
@@ -167,10 +227,7 @@ def propagate_successful_delivery_possession(
                 propagated_id,
             ).alias(development_column)
         )
-        .drop(
-            _CURRENT_POSSESSION_COLUMN,
-            _SUCCESSFUL_DELIVERY_COLUMN,
-        )
+        .drop(*temporary_columns)
     )
 
 
@@ -182,7 +239,8 @@ def create_synthetic_final_pass_frame(
     The synthetic row carries the passer's derived possession IDs and
     the receiver frame's tracking state. All other source fields are
     null. Exactly one row is created per delivery boundary, even when a
-    frame has duplicate source rows.
+    frame has duplicate source rows. Flagged conflict frames reset the
+    delivery history and cannot receive a synthetic endpoint.
     """
     schema = df_in.collect_schema()
     development_team = "dev_match_team_possession_id"
@@ -210,10 +268,16 @@ def create_synthetic_final_pass_frame(
     previous_player = "__previous_player_possession_id"
     previous_team = "__previous_team_possession_id"
     previous_success = "__previous_successful_player_possession_id"
+    has_conflict_flags = POSSESSION_CONFLICT_COLUMN in schema
+    conflict_aggregations = (
+        [pl.col(POSSESSION_CONFLICT_COLUMN).any()]
+        if has_conflict_flags else []
+    )
 
     frame_state = (
         df_in.group_by(SORT_COLUMNS)
         .agg(
+            *conflict_aggregations,
             pl.col("match_team_player_possession_id")
             .drop_nulls()
             .first()
@@ -233,21 +297,39 @@ def create_synthetic_final_pass_frame(
                 for column in TRACKING_COLUMNS
             ),
         )
-        .with_columns(
-            pl.col(frame_player)
-            .shift(1)
-            .over("game_id", order_by="framenum")
-            .alias(previous_player),
-            pl.col(frame_team)
-            .shift(1)
-            .over("game_id", order_by="framenum")
-            .alias(previous_team),
-            pl.col(successful_player)
-            .forward_fill()
-            .shift(1)
-            .over("game_id", order_by="framenum")
-            .alias(previous_success),
+    )
+    partition_columns = ("game_id",)
+    if has_conflict_flags:
+        frame_state = frame_state.sort(SORT_COLUMNS).with_columns(
+            pl.col(POSSESSION_CONFLICT_COLUMN)
+            .cast(pl.UInt32)
+            .cum_sum()
+            .over("game_id")
+            .alias(_POSSESSION_SEGMENT_COLUMN),
+            *(
+                pl.when(~pl.col(POSSESSION_CONFLICT_COLUMN))
+                .then(pl.col(column)).alias(column)
+                for column in (
+                    receiver_player, frame_player, frame_team,
+                    successful_player,
+                )
+            ),
         )
+        partition_columns = ("game_id", _POSSESSION_SEGMENT_COLUMN)
+    frame_state = frame_state.with_columns(
+        pl.col(frame_player)
+        .shift(1)
+        .over(partition_columns, order_by="framenum")
+        .alias(previous_player),
+        pl.col(frame_team)
+        .shift(1)
+        .over(partition_columns, order_by="framenum")
+        .alias(previous_team),
+        pl.col(successful_player)
+        .forward_fill()
+        .shift(1)
+        .over(partition_columns, order_by="framenum")
+        .alias(previous_success),
     )
     delivery_boundaries = frame_state.filter(
         pl.col(receiver_player).is_not_null()
@@ -263,6 +345,8 @@ def create_synthetic_final_pass_frame(
         development_player: pl.col(previous_player),
         **{column: pl.col(column) for column in TRACKING_COLUMNS},
     }
+    if has_conflict_flags:
+        synthetic_values[POSSESSION_CONFLICT_COLUMN] = pl.lit(False)
     source_schema = {
         column: dtype
         for column, dtype in schema.items()
