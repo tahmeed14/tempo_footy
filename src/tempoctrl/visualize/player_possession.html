@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Player possession</title>
+<style>
+body { margin: 8px; font: 15px system-ui; color: #17251d; }
+canvas { width: 100%; max-width: 1000px; display: block; }
+.controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+button, select { padding: 7px; font: inherit; }
+input { flex: 1; min-width: 150px; }
+#status { margin: 10px 0; }
+</style>
+<canvas id="pitch" width="1000" height="660"
+        aria-label="Soccer tracking frame"></canvas>
+<p>🟠 Selected player · 🔵 Teammates · 🔴 Opponents · ⚪ Ball</p>
+<div class="controls">
+  <button id="previous" aria-label="Previous frame">◀ Frame</button>
+  <button id="play">Play</button>
+  <button id="next" aria-label="Next frame">Frame ▶</button>
+  <input id="scrub" type="range" min="0" value="0"
+         aria-label="Tracking frame">
+  <label>Speed <select id="speed">
+    <option value="0.25">0.25×</option>
+    <option value="0.5">0.5×</option>
+    <option value="1" selected>1×</option>
+    <option value="2">2×</option>
+  </select></label>
+</div>
+<p id="status" aria-live="polite"></p>
+<script>
+const data = __POSSESSION_DATA__;
+const canvas = document.getElementById('pitch');
+const ctx = canvas.getContext('2d');
+const scrub = document.getElementById('scrub');
+const play = document.getElementById('play');
+const speed = document.getElementById('speed');
+let index = 0, timer = null;
+scrub.max = data.frames.length - 1;
+const scale = 8.8;
+const px = x => 38 + (x + 52.5) * scale;
+const py = y => 30 + (34 - y) * scale;
+function rect(x, y, w, h) {
+  ctx.strokeRect(px(x), py(y), w * scale, h * scale);
+}
+function circle(x, y, radius, color) {
+  ctx.beginPath(); ctx.arc(px(x), py(y), radius, 0, 2 * Math.PI);
+  if (color) { ctx.fillStyle = color; ctx.fill(); }
+  ctx.stroke();
+}
+function draw() {
+  ctx.fillStyle = '#287747'; ctx.fillRect(0, 0, 1000, 660);
+  ctx.strokeStyle = '#ecf3e9'; ctx.lineWidth = 2;
+  rect(-52.5, 34, 105, 68);
+  ctx.beginPath(); ctx.moveTo(px(0), py(34));
+  ctx.lineTo(px(0), py(-34)); ctx.stroke();
+  circle(0, 0, 9.15 * scale);
+  rect(-52.5, 20.16, 16.5, 40.32);
+  rect(36, 20.16, 16.5, 40.32);
+  rect(-52.5, 9.16, 5.5, 18.32);
+  rect(47, 9.16, 5.5, 18.32);
+  const frame = data.frames[index];
+  for (const p of frame.players) {
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = p.selected ? 3 : 1;
+    circle(p.x, p.y, p.selected ? 12 : 10, p.color);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 11px system-ui';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(p.label, px(p.x), py(p.y));
+  }
+  if (frame.ball) {
+    ctx.strokeStyle = '#111'; ctx.lineWidth = 1;
+    circle(frame.ball.x, frame.ball.y, 5, '#fff');
+  }
+  const elapsed = (frame.frame - data.frames[0].frame) / data.fps;
+  let status = `Frame ${frame.frame} · ${index + 1}/${data.frames.length}`;
+  status += ` · ${elapsed.toFixed(2)} s from start`;
+  status += ' · Possession ball-speed tempo: ';
+  status += Number.isFinite(data.ball_speed_tempo)
+    ? `${data.ball_speed_tempo.toFixed(2)} m/s` : 'unavailable';
+  if (!frame.players.some(p => p.selected)) {
+    status += ' · Selected player not visible in this frame';
+  }
+  if (!frame.ball) status += ' · Ball unavailable';
+  if (frame.endpoint) status += ' · Shared pass endpoint';
+  document.getElementById('status').textContent = status;
+  scrub.value = index;
+}
+function pause() {
+  clearTimeout(timer); timer = null; play.textContent = 'Play';
+}
+function schedule() {
+  if (index >= data.frames.length - 1) { pause(); return; }
+  const gap = data.frames[index + 1].frame - data.frames[index].frame;
+  timer = setTimeout(() => { index++; draw(); schedule(); },
+    1000 * gap / data.fps / Number(speed.value));
+}
+play.onclick = () => {
+  if (timer !== null) { pause(); return; }
+  if (index === data.frames.length - 1) index = 0;
+  draw(); play.textContent = 'Pause'; schedule();
+};
+document.getElementById('previous').onclick = () => {
+  pause(); index = Math.max(0, index - 1); draw();
+};
+document.getElementById('next').onclick = () => {
+  pause(); index = Math.min(data.frames.length - 1, index + 1); draw();
+};
+scrub.oninput = () => { pause(); index = Number(scrub.value); draw(); };
+speed.onchange = () => {
+  if (timer !== null) { clearTimeout(timer); schedule(); }
+};
+draw();
+</script>
+</html>
