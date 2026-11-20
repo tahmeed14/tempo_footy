@@ -28,7 +28,7 @@ class GameFrameRate:
 
 
 def _validate_frame_rate_spec(frame_rate: FrameRateSpec) -> None:
-    """Validate a shared rate or a complete per-game rate mapping."""
+    """Require finite positive rates and reject Boolean values."""
     rates = (
         tuple(frame_rate.values())
         if isinstance(frame_rate, Mapping)
@@ -36,9 +36,13 @@ def _validate_frame_rate_spec(frame_rate: FrameRateSpec) -> None:
     )
     if not rates:
         raise ValueError("frame_rate mapping cannot be empty.")
-    if any(not math.isfinite(rate) or rate <= 0 for rate in rates):
+    if any(
+        isinstance(rate, bool) or not math.isfinite(rate) or rate <= 0
+        for rate in rates
+    ):
         raise ValueError(
-            "frame_rate values must be finite and greater than 0."
+            "frame_rate values must be finite and greater than 0; "
+            "Boolean values are not allowed."
         )
 
 

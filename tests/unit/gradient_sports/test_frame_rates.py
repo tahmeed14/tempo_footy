@@ -11,7 +11,9 @@ import pytest
 from pipelines import pipeline_possessions
 from tempoctrl.gradient_sports.frame_rates import (
     GRADIENT_SPORTS_DEFAULT_FPS,
+    FrameRateSpec,
     GameFrameRate,
+    add_frame_rate_column,
     resolve_gradient_sports_frame_rates,
 )
 
@@ -266,3 +268,78 @@ def test_pipeline_rejects_repeated_matches_before_loading_possessions(
 
     loader.assert_not_called()
     assert not output_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "frame_rate",
+    [True, False, {101: True}, {101: False}, {101: 25.0, 102: True}],
+)
+def test_frame_rate_column_rejects_boolean_scalars_and_mapping_values(
+    frame_rate: FrameRateSpec,
+) -> None:
+    """Reject Boolean FPS values before building movement metrics.
+
+    Input contains two game IDs and either a Boolean scalar or a
+    mapping with a Boolean value, optionally mixed with a valid rate.
+    Expect ValueError mentioning Boolean values before collection.
+    Catch True silently becoming 1 FPS or being accepted inside a map.
+    """
+    source = pl.DataFrame({"game_id": [101, 102]}).lazy()
+
+    with pytest.raises(ValueError, match="Boolean values are not allowed"):
+        add_frame_rate_column(source, frame_rate)
+
+
+@pytest.mark.parametrize("default_frame_rate", [True, False])
+@pytest.mark.parametrize("has_metadata", [False, True])
+def test_resolver_rejects_boolean_fallback_even_when_metadata_exists(
+    tmp_path: Path,
+    default_frame_rate: bool,
+    has_metadata: bool,
+) -> None:
+    """Reject Boolean defaults consistently with metadata validation.
+
+    Input is one empty match file, a Boolean default rate, and optional
+    valid 25-FPS metadata. Expect ValueError in both cases, catching an
+    invalid fallback being accepted until a later match needs it.
+    """
+    path = tmp_path / "101.parquet"
+    path.touch()
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    if has_metadata:
+        pl.DataFrame({"fps": [25.0]}).write_json(metadata_dir / "101.json")
+
+    with pytest.raises(ValueError, match="Boolean values are not allowed"):
+        resolve_gradient_sports_frame_rates(
+            path, metadata_dir, default_frame_rate=default_frame_rate
+        )
+
+
+@pytest.mark.parametrize(
+    ("frame_rate", "expected"),
+    [
+        (1, [1.0, 1.0]),
+        (29.97, [29.97, 29.97]),
+        ({101: 1, 102: 50}, [1.0, 50.0]),
+        ({101: 25.0, 102: 29.97}, [25.0, 29.97]),
+    ],
+)
+def test_frame_rate_column_preserves_valid_numeric_rates(
+    frame_rate: FrameRateSpec,
+    expected: list[float],
+) -> None:
+    """Keep positive integer and float FPS values, including numeric 1.
+
+    Input contains two games with a scalar or per-game numeric rate.
+    Expect two unchanged game IDs and explicit Float64 rates. Catch
+    rejecting 1 along with True, changing mapping lookup, or changing
+    rate dtypes while excluding Boolean inputs.
+    """
+    source = pl.DataFrame({"game_id": [101, 102]}).lazy()
+
+    result = add_frame_rate_column(source, frame_rate).collect()
+
+    assert result["game_id"].to_list() == [101, 102]
+    assert result["frame_rate"].to_list() == expected
+    assert result.schema["frame_rate"] == pl.Float64
