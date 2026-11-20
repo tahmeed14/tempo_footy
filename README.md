@@ -209,6 +209,9 @@ Tracking stages are written to temporary files beside their destination.
 Their match identity is checked before atomic replacement, so failed writes
 or replacements preserve the previous stage. Temporary files are removed
 after success or handled failures.
+Processed tracking outputs also use temporary writes and schema validation
+before atomic replacement. With processed overwrite disabled, existing
+outputs are reused; missing outputs are still created.
 
 ### 2. Reproduce the model dataframe
 
