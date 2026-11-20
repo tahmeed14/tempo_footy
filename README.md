@@ -200,6 +200,12 @@ the leftover paths without failing an already published batch. If a write
 or publication error is active, cleanup failures are attached as notes to
 that original error.
 
+Tracking stages also record the resolved source path, modification time,
+and byte size in their Parquet metadata. Missing or changed provenance,
+unreadable caches, and conflicting match IDs trigger restaging. Existing
+tracking stages without provenance are rebuilt once, then reused on later
+runs. Source checks use these file attributes rather than a content hash.
+
 ### 2. Reproduce the model dataframe
 
 After the development pipeline finishes, create the final dataframe used to

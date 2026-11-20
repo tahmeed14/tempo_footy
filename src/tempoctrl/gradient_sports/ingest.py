@@ -381,13 +381,30 @@ def _validate_tracking_match_id(
         )
 
 
+def _tracking_source_metadata(raw_path: Path) -> dict[str, str]:
+    """Record tracking source provenance in Parquet metadata."""
+    source_stat = raw_path.stat()
+    return {
+        "tempoctrl.tracking_stage.version": "1",
+        "tempoctrl.tracking_stage.source_path": str(raw_path.resolve()),
+        "tempoctrl.tracking_stage.source_mtime_ns": str(
+            source_stat.st_mtime_ns
+        ),
+        "tempoctrl.tracking_stage.source_size": str(source_stat.st_size),
+    }
+
+
 def tracking_stage_is_current(
     match_id: int | str,
     overwrite: bool = False,
     *,
     raw_path: str | Path | None = None,
 ) -> bool:
-    """Reuse a current stage only when its known match IDs agree."""
+    """Reuse a stage only when source provenance and match IDs agree.
+
+    Missing provenance, changed source path/time/size, unreadable cached
+    data, or invalid match identity require restaging.
+    """
     resolved_raw_path, staged_path = resolve_tracking_paths(
         match_id,
         raw_path,
@@ -404,11 +421,18 @@ def tracking_stage_is_current(
     )
     if not is_current:
         return False
+    expected_metadata = _tracking_source_metadata(resolved_raw_path)
     try:
+        cached_metadata = pl.read_parquet_metadata(staged_path)
+        if any(
+            cached_metadata.get(key) != value
+            for key, value in expected_metadata.items()
+        ):
+            return False
         _validate_tracking_match_id(
             pl.scan_parquet(staged_path), match_id, staged_path
         )
-    except ValueError:
+    except (OSError, pl.exceptions.PolarsError, ValueError):
         return False
     return True
 
@@ -424,6 +448,10 @@ def stage_tracking(
     Allow null rows and whole-number Float64 IDs used by the provider.
     Reject conflicting numeric filenames and invalid source match IDs
     before writing. Cached stages with wrong IDs require restaging.
+    Reuse stages only when their recorded resolved source path,
+    modification time, and byte size agree. Unreadable caches and legacy
+    stages without provenance are rebuilt. With overwrite=True, always
+    restage. Missing stages are created even with overwrite=False.
     """
     resolved_raw_path, staged_path = resolve_tracking_paths(
         match_id,
@@ -437,6 +465,7 @@ def stage_tracking(
     ):
         return staged_path
 
+    source_metadata = _tracking_source_metadata(resolved_raw_path)
     with bz2.open(resolved_raw_path, "rb") as file:
         df_tracking = pl.scan_ndjson(
             file,
@@ -444,7 +473,7 @@ def stage_tracking(
         )
         _validate_tracking_match_id(df_tracking, match_id, resolved_raw_path)
         staged_path.parent.mkdir(parents=True, exist_ok=True)
-        df_tracking.sink_parquet(staged_path)
+        df_tracking.sink_parquet(staged_path, metadata=source_metadata)
 
     return staged_path
 

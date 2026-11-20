@@ -150,6 +150,7 @@ def test_tracking_repairs_cached_match_identity(
     source = tmp_path / "snapshot.jsonl.bz2"
     _write_source(source, [{"gameRefId": 101.0, "marker": 7}])
     staged = stage_tracking(101, raw_path=source)
+    cached_metadata = pl.read_parquet_metadata(staged)
     ids = {
         "wrong": [202.0], "mixed": [101.0, 202.0], "null": [None],
         "empty": [],
@@ -160,7 +161,7 @@ def test_tracking_repairs_cached_match_identity(
             ids[cache_kind], dtype=pl.Float64
         )})
     )
-    cache.write_parquet(staged)
+    cache.write_parquet(staged, metadata=cached_metadata)
 
     assert not tracking_stage_is_current(101, raw_path=source)
     assert stage_tracking(101, raw_path=source) == staged

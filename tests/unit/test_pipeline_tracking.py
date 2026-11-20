@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import polars as pl
 import pytest
@@ -44,8 +45,8 @@ def _write_tracking_source(path: Path, frame_number: int) -> None:
         (None, 10, 10),
         ({"overwrite_stage": False, "overwrite_processed": False}, 10, 99),
         ({"overwrite_stage": False, "overwrite_processed": True}, 10, 10),
-        ({"overwrite_stage": True, "overwrite_processed": False}, 20, 99),
-        ({"overwrite_stage": True, "overwrite_processed": True}, 20, 20),
+        ({"overwrite_stage": True, "overwrite_processed": False}, 10, 99),
+        ({"overwrite_stage": True, "overwrite_processed": True}, 10, 10),
     ],
 )
 def test_tracking_overwrite_options_control_each_layer_independently(
@@ -59,13 +60,12 @@ def test_tracking_overwrite_options_control_each_layer_independently(
     """Keep cache reuse and processed replacement independent.
 
     Starting datasets:
-        Stage a one-frame source at frame 10, then replace its raw data
-        with frame 20 while retaining its older timestamp. Seed a prior
+        Stage an unchanged one-frame source at frame 10. Seed a prior
         processed file at frame 99. Exercise defaults or all flag pairs.
 
     Expected:
-        No joins occur. The stage retains frame 10 unless forced to
-        frame 20. Processed output stays at frame 99 when overwrite is
+        No joins occur. The stage is rewritten only when forced, keeping
+        frame 10. Processed output stays at frame 99 when overwrite is
         false, otherwise it contains the selected staged frame. Both
         files have one row; new processed outputs have ten columns.
         Returned paths and logs reflect the chosen actions.
@@ -79,20 +79,28 @@ def test_tracking_overwrite_options_control_each_layer_independently(
     _write_tracking_source(source, 10)
     staged = stage_tracking(101, raw_path=source)
     original_stage = staged.read_bytes()
-    _write_tracking_source(source, 20)
     processed = Path("data/processed/gradient_sports/tracking/101.parquet")
     processed.parent.mkdir(parents=True)
     pl.DataFrame({"framenum": [99]}).write_parquet(processed)
     original_processed = processed.read_bytes()
 
-    with caplog.at_level(logging.INFO):
+    with (
+        caplog.at_level(logging.INFO),
+        patch.object(
+            pl.LazyFrame, "sink_parquet", autospec=True,
+            side_effect=pl.LazyFrame.sink_parquet,
+        ) as sink,
+    ):
         paths = run_pipeline(101, source, **(options or {}))
 
     assert paths == (staged, processed)
     assert pl.read_parquet(staged)["frameNum"].to_list() == [expected_stage]
     output = pl.read_parquet(processed)
     assert output["framenum"].to_list() == [expected_processed]
-    if expected_stage == 10:
+    forced_stage = bool(options and options["overwrite_stage"])
+    processed_write = expected_processed != 99
+    assert sink.call_count == int(forced_stage) + int(processed_write)
+    if not forced_stage:
         assert staged.read_bytes() == original_stage
         assert "Loading staged tracking file:" in caplog.text
     else:
