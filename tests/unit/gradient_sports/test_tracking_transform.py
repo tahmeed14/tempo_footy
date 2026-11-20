@@ -4,9 +4,65 @@ import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from tempoctrl.gradient_sports.tracking_transform import recast_columns
+from tempoctrl.gradient_sports.tracking_transform import (
+    fill_game_id,
+    recast_columns,
+)
 
 ID_COLUMNS = ("game_id", "game_event_id", "possession_event_id")
+
+
+@pytest.mark.parametrize(
+    ("ids", "expected_ids"),
+    [
+        ([None, 101, None], [101, 101, 101]),
+        ([None, None, 101], [101, 101, 101]),
+        ([101, None, None], [101, 101, 101]),
+        ([101, 101], [101, 101]),
+        ([None, None], [None, None]),
+        ([], []),
+    ],
+)
+def test_fill_game_id_fills_all_missing_positions_without_reordering(
+    ids: list[int | None],
+    expected_ids: list[int | None],
+) -> None:
+    """Fill leading, interior, and trailing nulls in a single match.
+
+    Input has nullable Int32 IDs with one known match or no known IDs,
+    and unsorted UInt32 frame numbers. Expect explicit filled IDs while
+    retaining row count, order, dtypes, and all frame numbers. All-null
+    and empty inputs stay unknown or empty. This catches leading nulls,
+    invented match values, reordering, and empty-schema changes.
+    """
+    source = pl.DataFrame(
+        {
+            "game_id": pl.Series(ids, dtype=pl.Int32),
+            "framenum": pl.Series([30, 10, 20][:len(ids)], dtype=pl.UInt32),
+        }
+    )
+    expected = source.with_columns(
+        pl.Series("game_id", expected_ids, dtype=pl.Int32)
+    )
+
+    result = fill_game_id(source.lazy())
+
+    assert isinstance(result, pl.LazyFrame)
+    assert_frame_equal(result.collect(), expected)
+    assert_frame_equal(result.collect(engine="streaming"), expected)
+
+
+@pytest.mark.parametrize("row_count", [0, 2])
+def test_fill_game_id_preserves_entirely_null_dtype(row_count: int) -> None:
+    """Keep unknown IDs unknown when no typed match value exists.
+
+    Input is zero or two Null-typed game IDs. Expect the exact original
+    frame and Null dtype, catching accidental ID invention or failures
+    when no known value is available for either fill direction.
+    """
+    source = pl.DataFrame({"game_id": pl.Series([None] * row_count)})
+
+    assert_frame_equal(fill_game_id(source.lazy()).collect(), source)
 
 
 @pytest.mark.parametrize(

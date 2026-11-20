@@ -148,3 +148,45 @@ def test_tracking_creates_missing_outputs_when_overwrite_is_disabled(
     assert output.shape == (1, 10)
     assert output["framenum"].to_list() == [30]
     assert output["game_id"].to_list() == [101]
+
+
+def test_tracking_pipeline_fills_leading_match_id_without_changing_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fill every processed frame's ID from a sparse tracking source.
+
+    Starting datasets:
+        Three compressed tracking frames numbered 10, 20, and 30 have
+        gameRefId values null, 101.0, null and no previous outputs.
+
+    Expected:
+        Staging, scanning, transformation, and loading retain three rows
+        in order. The raw stage keeps sparse Float64 IDs; the processed
+        ten-column output has Int32 game_id 101 on every frame. No joins
+        occur and no rows, known values, or unmatched frames disappear.
+
+    Guards against:
+        Losing leading frame identities, mutating raw staged data,
+        rejecting valid sparse inputs, or reordering frames during fill.
+    """
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "101.jsonl.bz2"
+    _write_tracking_source(source, 10)
+    with bz2.open(source, "rt", encoding="utf-8") as stream:
+        template = json.loads(stream.readline())
+    with bz2.open(source, "wt", encoding="utf-8") as stream:
+        for number, game_id in [(10, None), (20, 101.0), (30, None)]:
+            row = {**template, "gameRefId": game_id, "frameNum": number}
+            stream.write(json.dumps(row) + "\n")
+
+    staged, processed = run_pipeline(101, source)
+
+    raw = pl.read_parquet(staged)
+    assert raw["gameRefId"].to_list() == [None, 101.0, None]
+    assert raw["frameNum"].to_list() == [10, 20, 30]
+    output = pl.read_parquet(processed)
+    assert output.shape == (3, 10)
+    assert output.schema["game_id"] == pl.Int32
+    assert output["game_id"].to_list() == [101, 101, 101]
+    assert output["framenum"].to_list() == [10, 20, 30]

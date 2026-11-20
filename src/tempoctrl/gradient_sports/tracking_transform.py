@@ -56,8 +56,16 @@ def recast_columns(df_in: pl.LazyFrame) -> pl.LazyFrame:
 
 
 def fill_game_id(df_in: pl.LazyFrame) -> pl.LazyFrame:
-    """Fill missing game identifiers."""
-    return df_in.with_columns(pl.col("game_id").forward_fill())
+    """Fill all missing IDs in validated single-match data.
+
+    Staging validates that all known IDs identify the same match.
+    Forward fill, then fill any leading nulls from that known ID without
+    reordering frames. All-null inputs remain unknown; empty inputs stay
+    empty. This function expects one validated match per input query.
+    """
+    return df_in.with_columns(
+        pl.col("game_id").forward_fill().backward_fill()
+    )
 
 
 def select_columns(df_in: pl.LazyFrame) -> pl.LazyFrame:
