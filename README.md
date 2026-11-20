@@ -212,6 +212,9 @@ after success or handled failures.
 Processed tracking outputs also use temporary writes and schema validation
 before atomic replacement. With processed overwrite disabled, existing
 outputs are reused; missing outputs are still created.
+Integrated match files likewise use temporary writes and schema validation
+before atomic replacement, preserving prior outputs after handled write or
+replacement failures.
 
 ### 2. Reproduce the model dataframe
 

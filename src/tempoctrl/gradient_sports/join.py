@@ -1,6 +1,7 @@
 """Join Gradient Sports tracking and event data."""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import polars as pl
 
@@ -122,15 +123,29 @@ def possession_load(
     match_id: int | str,
     overwrite: bool = False,
 ) -> Path:
-    """Join and save integrated possession data, returning its path."""
+    """Publish integrated data through a validated temporary Parquet.
+
+    Reuse existing files when overwrite=False. Otherwise finish writing
+    and validate the temporary schema before atomic replacement on the
+    same filesystem. Handled write, validation, or replacement failures
+    preserve previous output and remove temporary files.
+    """
     output_path = Path(f"data/integrated/gradient_sports/{match_id}.parquet")
 
     if output_path.is_file() and not overwrite:
         return output_path
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    possession_join(match_id).sink_parquet(
-        output_path,
-        compression="zstd",
-    )
+    df_out = possession_join(match_id)
+    with TemporaryDirectory(
+        dir=output_path.parent, prefix=f".{output_path.stem}-"
+    ) as temporary_dir:
+        temporary_path = Path(temporary_dir) / output_path.name
+        df_out.sink_parquet(temporary_path, compression="zstd")
+        written_schema = pl.scan_parquet(temporary_path).collect_schema()
+        if written_schema != df_out.collect_schema():
+            raise ValueError(
+                f"Integrated output schema mismatch: {output_path}"
+            )
+        temporary_path.replace(output_path)
     return output_path
