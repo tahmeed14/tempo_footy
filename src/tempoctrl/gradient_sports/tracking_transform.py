@@ -35,8 +35,24 @@ def rename_columns(df_in: pl.LazyFrame) -> pl.LazyFrame:
 
 
 def recast_columns(df_in: pl.LazyFrame) -> pl.LazyFrame:
-    """Cast tracking columns to their expected data types."""
-    return df_in.cast(RECAST_MAPPER)
+    """Cast tracking IDs, rejecting fractional and non-finite floats.
+
+    Keep nulls and whole-number floats. Guard floating-point inputs
+    inside the lazy query: invalid values become NaN, which the strict
+    integer cast rejects instead of silently truncating a fractional ID.
+    Integer overflow and invalid String IDs also raise during execution.
+    """
+    schema = df_in.collect_schema()
+    expressions = []
+    for column, dtype in RECAST_MAPPER.items():
+        value = pl.col(column)
+        if schema[column].is_float():
+            valid = value.is_null() | (
+                value.is_finite() & (value == value.floor())
+            )
+            value = pl.when(valid).then(value).otherwise(float("nan"))
+        expressions.append(value.cast(dtype, strict=True).alias(column))
+    return df_in.with_columns(expressions)
 
 
 def fill_game_id(df_in: pl.LazyFrame) -> pl.LazyFrame:
