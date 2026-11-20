@@ -147,6 +147,97 @@ def test_tracking_refreshes_changed_source_stats(
     assert tracking_stage_is_current(101, raw_path=raw_source)
 
 
+@pytest.mark.parametrize("existing_stage", [False, True])
+@pytest.mark.parametrize(
+    "failure", ["write", "truncated", "identity", "replace"]
+)
+def test_tracking_stage_failure_preserves_old_data_and_allows_retry(
+    raw_source: Path,
+    existing_stage: bool,
+    failure: str,
+) -> None:
+    """Publish only validated tracking stages and preserve prior data.
+
+    Input is marker A, optionally staged, then replacement marker B.
+    Inject partial bytes and a write error, truncated bytes without an
+    error, wrong-match Parquet, or a replacement error.
+    Expect the original stage to remain byte-for-byte unchanged, or no
+    stage when initially absent. All temporary files must disappear.
+    An ordinary retry must publish marker B and a reusable cache. This
+    catches destructive overwrites, invalid publication, leaked copies,
+    and retries reusing an interrupted or wrong-match file.
+    """
+    staged = Path("data/staged/gradient_sports/tracking/101.parquet")
+    old_bytes = None
+    if existing_stage:
+        stage_tracking(101, raw_path=raw_source)
+        old_bytes = staged.read_bytes()
+    _write_source(raw_source, "B", timestamp=500)
+    original_sink = pl.LazyFrame.sink_parquet
+    write_targets: list[Path] = []
+
+    def failed_sink(
+        frame: pl.LazyFrame,
+        path: str | Path,
+        **kwargs: object,
+    ) -> None:
+        """Inject the selected failure into a pending tracking file.
+
+        Input is a lazy frame and destination. Record the temporary
+        path, then write partial bytes, a wrong-match frame, or normal
+        data for the replacement-error case. This catches writes to the
+        public stage before validation and atomic publication.
+        """
+        destination = Path(path)
+        write_targets.append(destination)
+        if failure in ("write", "truncated"):
+            destination.write_bytes(b"partial tracking parquet")
+            if failure == "write":
+                raise OSError("simulated tracking write failure")
+            return
+        if failure == "identity":
+            frame = pl.DataFrame(
+                {"gameRefId": [202.0], "marker": ["wrong"]}
+            ).lazy()
+        original_sink(frame, path, **kwargs)
+
+    original_replace = Path.replace
+
+    def failed_replace(source: Path, target: str | Path) -> Path:
+        """Fail final replacement without touching the public stage.
+
+        Input is a pending file and target. In replacement mode raise
+        OSError; otherwise publish normally. This tests failure after a
+        complete validated write, rather than during serialization.
+        """
+        if failure == "replace":
+            raise OSError("simulated tracking replacement failure")
+        return original_replace(source, target)
+
+    with (
+        patch.object(pl.LazyFrame, "sink_parquet", failed_sink),
+        patch.object(Path, "replace", failed_replace),
+    ):
+        with pytest.raises((OSError, ValueError, pl.exceptions.PolarsError)):
+            stage_tracking(101, overwrite=True, raw_path=raw_source)
+
+    assert len(write_targets) == 1
+    assert write_targets[0] != staged
+    if existing_stage:
+        assert staged.read_bytes() == old_bytes
+        assert list(staged.parent.iterdir()) == [staged]
+    else:
+        assert not staged.exists()
+        assert list(staged.parent.iterdir()) == []
+    assert stage_tracking(101, raw_path=raw_source) == staged
+    assert_frame_equal(
+        pl.read_parquet(staged),
+        pl.DataFrame({"gameRefId": [101.0], "marker": ["B"]}),
+    )
+    assert tracking_stage_is_current(101, raw_path=raw_source)
+    assert list(staged.parent.iterdir()) == [staged]
+
+
 @pytest.mark.parametrize(
     "cache_kind", ["legacy", "empty", "invalid", "truncated"]
 )

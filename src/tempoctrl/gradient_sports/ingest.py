@@ -452,6 +452,10 @@ def stage_tracking(
     modification time, and byte size agree. Unreadable caches and legacy
     stages without provenance are rebuilt. With overwrite=True, always
     restage. Missing stages are created even with overwrite=False.
+    Write to a temporary file on the destination filesystem and validate
+    its match identity before atomically replacing the public stage.
+    Handled write or replacement failures preserve any previous stage
+    and remove temporary files.
     """
     resolved_raw_path, staged_path = resolve_tracking_paths(
         match_id,
@@ -473,7 +477,15 @@ def stage_tracking(
         )
         _validate_tracking_match_id(df_tracking, match_id, resolved_raw_path)
         staged_path.parent.mkdir(parents=True, exist_ok=True)
-        df_tracking.sink_parquet(staged_path, metadata=source_metadata)
+        with TemporaryDirectory(
+            dir=staged_path.parent, prefix=f".{staged_path.stem}-"
+        ) as temporary_dir:
+            temporary_path = Path(temporary_dir) / staged_path.name
+            df_tracking.sink_parquet(temporary_path, metadata=source_metadata)
+            _validate_tracking_match_id(
+                pl.scan_parquet(temporary_path), match_id, temporary_path
+            )
+            temporary_path.replace(staged_path)
 
     return staged_path
 

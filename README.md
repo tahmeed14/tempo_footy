@@ -205,6 +205,10 @@ and byte size in their Parquet metadata. Missing or changed provenance,
 unreadable caches, and conflicting match IDs trigger restaging. Existing
 tracking stages without provenance are rebuilt once, then reused on later
 runs. Source checks use these file attributes rather than a content hash.
+Tracking stages are written to temporary files beside their destination.
+Their match identity is checked before atomic replacement, so failed writes
+or replacements preserve the previous stage. Temporary files are removed
+after success or handled failures.
 
 ### 2. Reproduce the model dataframe
 
