@@ -24,6 +24,10 @@ Select **Player Name**, **Opponent Team**, and a possession. Use Play/Pause,
 the previous/next frame buttons, the frame slider, and playback speed.
 Every available tracking frame is included; gaps retain their elapsed time.
 Download a standalone interactive HTML file to share or reopen offline.
+The frame status line also shows **Possession ball-speed tempo** in m/s,
+rounded to two decimal places. It uses `ball_speed_tempo_player` from the
+possession summary and stays constant during playback. Missing or invalid
+values show as unavailable.
 
 Orange identifies the selected player by their match roster shirt number and
 home/away team. Teammates are blue, opponents red, and the ball white. Orange

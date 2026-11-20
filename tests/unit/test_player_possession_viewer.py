@@ -1,5 +1,6 @@
 """Regressions for team-relative tracking and pass boundary playback."""
 
+import json
 from pathlib import Path
 
 import polars as pl
@@ -164,3 +165,29 @@ def test_invalid_playback_rate_is_rejected(fps: float) -> None:
         possession_payload(
             _frames(), shirt_number=9, home_team=True, frame_rate=fps,
         )
+
+
+@pytest.mark.parametrize("tempo, expected", [
+    (7.25, 7.25), (0.0, 0.0), (None, None),
+    (float("nan"), None), (float("inf"), None), (-1.0, None),
+])
+def test_possession_tempo_in_export(
+    tempo: float | None, expected: float | None,
+) -> None:
+    """Export a possession-level tempo without changing tracking frames.
+
+    Input: normal tracking DataFrame plus a known tempo or unavailable,
+    negative or nonfinite value.
+    Expected: HTML embeds 7.25 or zero unchanged, invalid/missing values
+    become JSON null; all three unique tracking frames remain present.
+    Guards against: dropping summary metrics in export, reporting missing
+    tempo as zero, or failing JSON serialization on missing measurements.
+    """
+    html = visualize_player_possession(
+        _frames(), shirt_number=9, home_team=True, frame_rate=25,
+        ball_speed_tempo=tempo,
+    )
+    encoded = html.split("const data = ", 1)[1].split(";\n", 1)[0]
+    payload = json.loads(encoded)
+    assert payload["ball_speed_tempo"] == expected
+    assert [row["frame"] for row in payload["frames"]] == [10, 11, 12]

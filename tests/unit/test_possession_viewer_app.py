@@ -27,6 +27,7 @@ def _write_dataset(data_dir: Path, game_id: int, name: str) -> None:
         "game_id": [game_id],
         "match_team_player_possession_id": [possession_id],
         "start_frame": [10], "end_frame": [11], "frame_rate": [25.0],
+        "ball_speed_tempo_player": [game_id + 0.25],
     }).write_parquet(analysis / "player_possessions.parquet")
     pl.DataFrame({
         "game_id": [game_id],
@@ -85,9 +86,11 @@ def test_external_directory_switch_updates_catalogue_and_tracking(
         "Game 7 vs Away | 00:01 | frames 10–11"
     ]
     assert any("2 available frames" in item.value for item in app.caption)
+    assert '"ball_speed_tempo": 7.25' in app.get("iframe")[0].proto.srcdoc
     app.sidebar.text_input[0].set_value("../second dataset").run()
     assert not app.exception and not app.error
     assert app.sidebar.selectbox[0].options == ["Second Player (Home)"]
+    assert '"ball_speed_tempo": 8.25' in app.get("iframe")[0].proto.srcdoc
     assert app.selectbox[0].options == [
         "Game 8 vs Away | 00:01 | frames 10–11"
     ]

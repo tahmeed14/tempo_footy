@@ -122,6 +122,7 @@ def main() -> None:
             frames, shirt_number=row["shirt_number"],
             home_team=row["hometeam"], frame_rate=row["frame_rate"],
             show_estimated=show_estimated,
+            ball_speed_tempo=row.get("ball_speed_tempo_player"),
         )
         st.iframe(html, height=850, alt="Player possession playback")
         st.download_button(

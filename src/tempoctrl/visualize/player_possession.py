@@ -21,6 +21,7 @@ def _valid_position(record: dict[str, Any]) -> bool:
 def possession_payload(
     frames: pl.DataFrame, *, shirt_number: int, home_team: bool,
     frame_rate: float, show_estimated: bool = True,
+    ball_speed_tempo: float | None = None,
 ) -> dict[str, Any]:
     """Prepare ordered browser frames with team-relative player colors.
 
@@ -64,12 +65,16 @@ def possession_payload(
             "ball": {k: ball[k] for k in ("x", "y")} if ball else None,
             "endpoint": bool(row.get("is_synthetic_pass_end")),
         })
-    return {"fps": frame_rate, "frames": rows}
+    tempo = ball_speed_tempo
+    if tempo is not None and (not math.isfinite(tempo) or tempo < 0):
+        tempo = None
+    return {"fps": frame_rate, "frames": rows, "ball_speed_tempo": tempo}
 
 
 def visualize_player_possession(
     frames: pl.DataFrame, *, shirt_number: int, home_team: bool,
     frame_rate: float, show_estimated: bool = True,
+    ball_speed_tempo: float | None = None,
 ) -> str:
     """Return standalone HTML with play, pause, step, and scrub controls.
 
@@ -77,10 +82,13 @@ def visualize_player_possession(
     Streamlit. Every observed frame is retained. Frame gaps affect playback
     timing; no positions are invented between observations. The selected
     player stays orange throughout the attributed spell, even in flight.
+    ``ball_speed_tempo`` is the whole-possession metric in m/s, shown
+    beside the frame status. Missing or invalid values show unavailable.
     """
     payload = possession_payload(
         frames, shirt_number=shirt_number, home_team=home_team,
         frame_rate=frame_rate, show_estimated=show_estimated,
+        ball_speed_tempo=ball_speed_tempo,
     )
     template = Path(__file__).with_name("player_possession.html").read_text()
     data = json.dumps(payload, allow_nan=False).replace("<", "\\u003c")
