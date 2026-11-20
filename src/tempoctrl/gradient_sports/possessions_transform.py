@@ -45,6 +45,9 @@ ATTACKING_DIRECTION_COLUMNS = (
 _CURRENT_POSSESSION_COLUMN = "__current_player_possession_id"
 _SUCCESSFUL_DELIVERY_COLUMN = "__successful_delivery_possession_id"
 _POSSESSION_SEGMENT_COLUMN = "__possession_segment"
+_CURRENT_TEAM_POSSESSION_COLUMN = "__current_team_possession_id"
+_TEAM_BOUNDARY_COLUMN = "__team_possession_boundary"
+_TEAM_SEGMENT_COLUMN = "__team_possession_segment"
 POSSESSION_CONFLICT_COLUMN = "has_possession_conflict"
 SYNTHETIC_PASS_END_COLUMN = "is_synthetic_pass_end"
 
@@ -180,6 +183,10 @@ def propagate_successful_delivery_possession(
     latest observed player possession in the game.
     When conflict flags are present, conflicting frames cannot seed or
     receive propagation and reset the delivery history for later rows.
+    A change between known team possession IDs also resets that history.
+    Missing team IDs alone do not stop an active delivery. Use derived
+    team IDs when available, otherwise source team IDs; callers without
+    either retain player-only propagation. Input must be frame ordered.
     """
     possession_column = "match_team_player_possession_id"
     development_column = f"dev_{possession_column}"
@@ -188,7 +195,8 @@ def propagate_successful_delivery_possession(
     temporary_columns = [
         _CURRENT_POSSESSION_COLUMN, _SUCCESSFUL_DELIVERY_COLUMN,
     ]
-    if POSSESSION_CONFLICT_COLUMN in df_in.collect_schema():
+    schema = df_in.collect_schema()
+    if POSSESSION_CONFLICT_COLUMN in schema:
         df_in = df_in.with_columns(
             pl.col(POSSESSION_CONFLICT_COLUMN)
             .cast(pl.UInt32)
@@ -201,6 +209,36 @@ def propagate_successful_delivery_possession(
         )
         partition_columns = ("game_id", _POSSESSION_SEGMENT_COLUMN)
         temporary_columns.append(_POSSESSION_SEGMENT_COLUMN)
+    team_column = next(
+        (
+            column for column in (
+                "dev_match_team_possession_id", "match_team_possession_id",
+            ) if column in schema
+        ),
+        None,
+    )
+    if team_column is not None:
+        current_team = pl.col(_CURRENT_TEAM_POSSESSION_COLUMN)
+        previous_team = current_team.shift(1).over(partition_columns)
+        df_in = (
+            df_in.with_columns(
+                pl.col(team_column).forward_fill().over(partition_columns)
+                .alias(_CURRENT_TEAM_POSSESSION_COLUMN)
+            )
+            .with_columns(
+                (previous_team.is_not_null() & (current_team != previous_team))
+                .fill_null(False).alias(_TEAM_BOUNDARY_COLUMN)
+            )
+            .with_columns(
+                pl.col(_TEAM_BOUNDARY_COLUMN).cast(pl.UInt32).cum_sum()
+                .over(partition_columns).alias(_TEAM_SEGMENT_COLUMN)
+            )
+        )
+        partition_columns = (*partition_columns, _TEAM_SEGMENT_COLUMN)
+        temporary_columns.extend((
+            _CURRENT_TEAM_POSSESSION_COLUMN, _TEAM_BOUNDARY_COLUMN,
+            _TEAM_SEGMENT_COLUMN,
+        ))
     df_in = df_in.with_columns(
         possession_id.alias(_CURRENT_POSSESSION_COLUMN)
     )

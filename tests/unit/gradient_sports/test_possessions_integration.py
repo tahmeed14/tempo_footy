@@ -623,3 +623,41 @@ def test_conflict_flags_survive_transforms_and_publication(
         "P", "P", "P", "Q", None, None,
         "P", None, "R", "R", "R", "C",
     ]
+
+
+def test_team_boundary_stops_delivery_in_the_transform_pipeline() -> None:
+    """Stop a passer before another team's unannotated player frames.
+
+    Input has six frames: successful P in team 1, an unknown gap, team 2
+    beginning before player Q is known, and a trailing unknown player.
+    Expect six source rows with derived P/P/null/null/Q/null and no
+    synthetic endpoints. Team 2's frames must not inherit P. Direction,
+    interpolation, and movement columns remain present. This exercises
+    the real transform chain and catches a boundary guard applied only
+    in direct helper calls or an endpoint fabricated after the stop.
+    """
+    frames = _tracking_frames({
+        "game_id": [1] * 6,
+        "framenum": [1, 2, 3, 4, 5, 6],
+        "match_team_possession_id": [
+            "team_1", None, "team_2", None, "team_2", "team_2",
+        ],
+        "match_team_player_possession_id": [
+            "P", None, None, None, "Q", None,
+        ],
+        "successful_pass_or_cross": [True, None, None, None, False, None],
+    })
+
+    result = transform_possessions(frames, frame_rate=25.0).collect()
+
+    assert result.height == 6
+    assert result["dev_match_team_player_possession_id"].to_list() == [
+        "P", "P", None, None, "Q", None,
+    ]
+    assert result["is_synthetic_pass_end"].sum() == 0
+    assert result["match_team_player_possession_id"].to_list() == [
+        "P", None, None, None, "Q", None,
+    ]
+    assert {"attacking_team_direction", "ball_speed", "balls_smooth"} <= (
+        set(result.columns)
+    )
