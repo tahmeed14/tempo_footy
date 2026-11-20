@@ -3,9 +3,113 @@
 from pathlib import Path
 from unittest.mock import Mock
 
+import polars as pl
 import pytest
 
 from pipelines import pipeline_integrate
+from tempoctrl.gradient_sports.join import KEEP_EVENT_COLUMNS
+
+
+@pytest.mark.parametrize(
+    ("existing", "overwrite"),
+    [(False, False), (False, True), (True, False), (True, True), (True, None)],
+)
+def test_integration_overwrite_controls_output_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing: bool,
+    overwrite: bool | None,
+) -> None:
+    """Control replacement while preserving integration's left-join API.
+
+    Starting datasets:
+        Two tracking frames have Int32 join keys; one matching event
+        uses Int64 keys. Optionally seed an old integrated file. Test
+        both overwrite values and the existing default behavior.
+
+    Expected:
+        Reuse prior bytes only when overwrite=False and output exists.
+        Otherwise write two rows in tracking order with the tracking
+        columns and selected event annotations. A many-to-one left join
+        attaches player 11 to frame 10 and null annotations to unmatched
+        frame 20. Default overwrite=True replaces old data. Missing
+        outputs are created regardless of the flag.
+
+    Guards against:
+        Ignoring the option, changing defaults, skipping absent outputs,
+        dropping unmatched frames, or failing to align join-key types.
+    """
+    monkeypatch.chdir(tmp_path)
+    events_dir = Path("data/processed/gradient_sports/events")
+    tracking_dir = Path("data/processed/gradient_sports/tracking")
+    events_dir.mkdir(parents=True)
+    tracking_dir.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "game_id": pl.Series([101, 101], dtype=pl.Int32),
+            "game_event_id": pl.Series([1, 2], dtype=pl.Int32),
+            "possession_event_id": pl.Series([11, 22], dtype=pl.Int32),
+            "framenum": [10, 20],
+        }
+    ).write_parquet(tracking_dir / "101.parquet")
+    pl.DataFrame(
+        {
+            "game_id": [101],
+            "game_event_id": [1],
+            "possession_event_id": [11],
+            "formattedgameclock": ["00:01"],
+            "match_team_possession_id": ["101_team_1"],
+            "match_team_player_possession_id": ["101_team_11_1"],
+            "team_possession_start": [True],
+            "player_id": [11],
+            "team_id": [1],
+            "setpiecetype": ["Open Play"],
+            "event_number": [1],
+            "game_event_type": ["PASS"],
+            "possession_event_type": ["PA"],
+            "successful_pass_or_cross": [True],
+        }
+    ).write_parquet(events_dir / "101.parquet")
+    target = Path("data/integrated/gradient_sports/101.parquet")
+    old_bytes = None
+    if existing:
+        target.parent.mkdir(parents=True)
+        pl.DataFrame({"marker": ["old"]}).write_parquet(target)
+        old_bytes = target.read_bytes()
+    options = {} if overwrite is None else {"overwrite": overwrite}
+
+    assert pipeline_integrate.run_pipeline(101, **options) == target
+
+    if existing and overwrite is False:
+        assert target.read_bytes() == old_bytes
+    else:
+        output = pl.read_parquet(target)
+        assert output.height == 2
+        assert set(output.columns) == {*KEEP_EVENT_COLUMNS, "framenum"}
+        annotations = output.select("framenum", "player_id", "event_number")
+        assert annotations.rows() == [
+            (10, 11, 1), (20, None, None)
+        ]
+
+
+def test_integration_reuse_does_not_require_processed_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reuse a retained output without opening either processed dataset.
+
+    Input is one old integrated file with no processed input folders.
+    Expect its unchanged bytes and path with overwrite=False. This
+    catches unnecessary input reads or joins on the cache-reuse path.
+    """
+    monkeypatch.chdir(tmp_path)
+    target = Path("data/integrated/gradient_sports/101.parquet")
+    target.parent.mkdir(parents=True)
+    pl.DataFrame({"marker": ["keep"]}).write_parquet(target)
+    original = target.read_bytes()
+
+    assert pipeline_integrate.run_pipeline(101, overwrite=False) == target
+    assert target.read_bytes() == original
 
 
 @pytest.fixture

@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 PIPELINE_DIVIDER = "=" * 72
 PROCESSED_EVENTS_DIRECTORY = Path("data/processed/gradient_sports/events")
 PROCESSED_TRACKING_DIRECTORY = Path("data/processed/gradient_sports/tracking")
+OVERWRITE = True
 
 
 def configure_logging() -> None:
@@ -19,9 +20,6 @@ def configure_logging() -> None:
         level=logging.DEBUG,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
-
-
-OVERWRITE = True
 
 
 def _discover_processed_match_ids(
@@ -100,9 +98,19 @@ def discover_match_ids(
     return tuple(sorted(event_match_ids))
 
 
-def run_pipeline(match_id: int) -> Path:
-    """Build one integrated match dataset and log its output path."""
-    output_path = possession_load(match_id, overwrite=OVERWRITE)
+def run_pipeline(match_id: int, *, overwrite: bool = OVERWRITE) -> Path:
+    """Build one integrated match dataset and log its output path.
+
+    Args:
+        match_id: Match identifier used for processed inputs and output.
+        overwrite: Replace an existing integrated output when True.
+            When False, reuse an existing file without reading inputs.
+            Missing outputs are created regardless of this option.
+
+    Returns:
+        The integrated match Parquet path.
+    """
+    output_path = possession_load(match_id, overwrite=overwrite)
     logger.info("Integration pipeline output: %s", output_path)
     return output_path
 
