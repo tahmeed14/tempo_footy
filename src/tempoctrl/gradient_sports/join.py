@@ -77,9 +77,11 @@ def scan_tracking(match_id: int | str) -> pl.LazyFrame:
 def possession_join(match_id: int | str) -> pl.LazyFrame:
     """Attach processed event data to every matching tracking frame.
 
-    Keep all tracking rows and join events using ``game_id`` and
-    ``game_event_id``. Event join keys are cast to the corresponding
-    tracking dtypes because the event dataset is substantially smaller.
+    Keep all tracking rows and join on ``game_id``, ``game_event_id``,
+    and ``possession_event_id``. Event join keys are cast to tracking
+    dtypes because the event dataset is substantially smaller. Reject
+    fractional/non-finite floating IDs before casting; allow nulls and
+    whole-number floats. Validation stays inside the lazy event query.
     """
     df_events = scan_events(match_id).select(KEEP_EVENT_COLUMNS)
     # df_events = df_events.(
@@ -89,10 +91,22 @@ def possession_join(match_id: int | str) -> pl.LazyFrame:
     df_tracking = scan_tracking(match_id)
 
     tracking_schema = df_tracking.collect_schema()
-    event_key_casts = [
-        pl.col(column_name).cast(tracking_schema[column_name])
-        for column_name in JOIN_KEYS
-    ]
+    event_schema = df_events.collect_schema()
+    event_key_casts = []
+    for column_name in JOIN_KEYS:
+        value = pl.col(column_name)
+        if event_schema[column_name].is_float():
+            valid = value.is_null() | (
+                value.is_finite() & (value == value.floor())
+            )
+            value = (
+                pl.when(valid).then(value).otherwise(float("nan"))
+                .cast(pl.Int64, strict=True)
+            )
+        event_key_casts.append(
+            value.cast(tracking_schema[column_name], strict=True)
+            .alias(column_name)
+        )
     df_events = df_events.with_columns(event_key_casts)
 
     df_out = df_tracking.join(
