@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import polars as pl
 import pytest
 
+from pipelines import pipeline_possessions
 from tempoctrl.gradient_sports.frame_rates import (
     GRADIENT_SPORTS_DEFAULT_FPS,
     GameFrameRate,
@@ -104,3 +106,163 @@ def test_resolver_rejects_invalid_existing_metadata(
             match_dir,
             metadata_dir,
         )
+
+
+@pytest.mark.parametrize("use_string_path", [False, True])
+@pytest.mark.parametrize(
+    "directory_name", ["102.parquet", "backup.parquet", "0101.parquet"]
+)
+def test_resolver_ignores_parquet_named_directories(
+    tmp_path: Path,
+    use_string_path: bool,
+    directory_name: str,
+) -> None:
+    """Resolve FPS only for immediate regular match files.
+
+    Input is one empty 101.parquet file and a Parquet-named directory
+    with a numeric, nonnumeric, or alias name containing a nested match.
+    Expect only match 101 with fallback FPS. Empty file contents prove
+    discovery does not scan rows. Catch phantom or recursive matches.
+    """
+    match_dir = tmp_path / "integrated"
+    match_dir.mkdir()
+    (match_dir / "101.parquet").touch()
+    nested = match_dir / directory_name
+    nested.mkdir()
+    (nested / "103.parquet").touch()
+    selection = str(match_dir) if use_string_path else match_dir
+
+    result = resolve_gradient_sports_frame_rates(
+        selection, tmp_path / "metadata"
+    )
+
+    assert result == (
+        GameFrameRate(101, GRADIENT_SPORTS_DEFAULT_FPS, "default"),
+    )
+
+
+def test_resolver_requires_regular_files_after_directory_filtering(
+    tmp_path: Path,
+) -> None:
+    """Report missing input when only Parquet-named directories exist.
+
+    Input contains a directory named 101.parquet and no regular match
+    file. Expect FileNotFoundError rather than a frame-rate resolution,
+    catching an empty discovery result being treated as a valid match.
+    """
+    (tmp_path / "101.parquet").mkdir()
+
+    with pytest.raises(FileNotFoundError, match="No integrated match"):
+        resolve_gradient_sports_frame_rates(tmp_path, tmp_path / "metadata")
+
+
+@pytest.mark.parametrize("selection_kind", ["directory", "sequence"])
+def test_resolver_rejects_duplicate_numeric_ids_before_metadata_reads(
+    tmp_path: Path,
+    selection_kind: str,
+) -> None:
+    """Reject alias filenames before reading any match metadata.
+
+    Input files 101.parquet and 0101.parquet both identify match 101;
+    its metadata is deliberately invalid JSON. Expect a duplicate-ID
+    ValueError naming both paths, not a JSON error. Catch silent ID
+    collisions, duplicated matches, or metadata reads before validation.
+    """
+    match_dir = tmp_path / "integrated"
+    match_dir.mkdir()
+    paths = [match_dir / name for name in ("101.parquet", "0101.parquet")]
+    for path in paths:
+        path.touch()
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    (metadata_dir / "101.json").write_text("invalid JSON")
+    selection = match_dir if selection_kind == "directory" else paths
+
+    with pytest.raises(
+        ValueError, match="Duplicate integrated match ID 101:"
+    ) as error:
+        resolve_gradient_sports_frame_rates(selection, metadata_dir)
+
+    assert all(str(path) in str(error.value) for path in paths)
+
+
+@pytest.mark.parametrize("different_directory", [False, True])
+def test_resolver_rejects_repeated_paths_and_ids_across_directories(
+    tmp_path: Path,
+    different_directory: bool,
+) -> None:
+    """Reject repeated selections even when paths live in other folders.
+
+    Input selects 101.parquet twice or two distinct files named
+    101.parquet in separate directories. Expect a duplicate-ID error
+    naming both paths. Catch path-only deduplication or double counting
+    a match supplied more than once.
+    """
+    first = tmp_path / "101.parquet"
+    first.touch()
+    second = first
+    if different_directory:
+        other = tmp_path / "other"
+        other.mkdir()
+        second = other / "101.parquet"
+        second.touch()
+
+    with pytest.raises(
+        ValueError, match="Duplicate integrated match ID 101:"
+    ) as error:
+        resolve_gradient_sports_frame_rates(
+            [first, second], tmp_path / "metadata"
+        )
+
+    assert str(first) in str(error.value)
+    assert str(second) in str(error.value)
+
+
+@pytest.mark.parametrize("selection_kind", ["single", "sequence"])
+def test_resolver_preserves_unique_alternative_filename_support(
+    tmp_path: Path,
+    selection_kind: str,
+) -> None:
+    """Allow a unique numeric filename without imposing canonical names.
+
+    Input is one empty 0101.parquet file and metadata for numeric ID 101
+    at 25 FPS. Expect one metadata-derived resolution for 101, catching
+    accidental rejection of unique aliases while fixing duplicate IDs.
+    """
+    path = tmp_path / "0101.parquet"
+    path.touch()
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    pl.DataFrame({"fps": [25.0]}).write_json(metadata_dir / "101.json")
+    selection = path if selection_kind == "single" else [path]
+
+    assert resolve_gradient_sports_frame_rates(selection, metadata_dir) == (
+        GameFrameRate(101, 25.0, "metadata"),
+    )
+
+
+def test_pipeline_rejects_repeated_matches_before_loading_possessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop repeated inputs before building or writing possession data.
+
+    Input selects one empty 101.parquet twice; the real FPS resolver
+    runs while the possession loader is mocked. Expect a duplicate-ID
+    error and no loader call or output directory. Catch a pipeline that
+    passes repeated tracking rows into transforms and tempo summaries.
+    """
+    path = tmp_path / "101.parquet"
+    path.touch()
+    loader = Mock()
+    monkeypatch.setattr(pipeline_possessions, "possessions_load", loader)
+    output_dir = tmp_path / "analysis"
+
+    with pytest.raises(ValueError, match="Duplicate integrated match ID"):
+        pipeline_possessions.run_pipeline(
+            [path, path], metadata_dir=tmp_path / "metadata",
+            output_dir=output_dir,
+        )
+
+    loader.assert_not_called()
+    assert not output_dir.exists()

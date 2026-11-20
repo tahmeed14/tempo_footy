@@ -509,6 +509,8 @@ def scan_processed_files(
 ) -> pl.LazyFrame:
     """Lazily scan one Parquet file or every file in a directory.
 
+    Directory discovery includes only immediate regular Parquet files.
+
     Args:
         df_path: One or more integrated match-level Parquet files, or a
             directory containing such files.
@@ -530,7 +532,10 @@ def scan_processed_files(
                 )
             parquet_files = [input_path]
         elif input_path.is_dir():
-            parquet_files = sorted(input_path.glob("*.parquet"))
+            parquet_files = sorted(
+                path for path in input_path.glob("*.parquet")
+                if path.is_file()
+            )
         else:
             raise FileNotFoundError(
                 f"Integrated data path does not exist: {input_path}"
