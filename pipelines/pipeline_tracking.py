@@ -5,6 +5,7 @@ from pathlib import Path
 from time import perf_counter
 
 from tempoctrl.gradient_sports.ingest import (
+    discover_tracking_files,
     resolve_tracking_paths,
     scan_tracking,
     stage_tracking,
@@ -16,7 +17,6 @@ from tempoctrl.pipeline_runtime import format_pipeline_runtime
 
 logger = logging.getLogger(__name__)
 PIPELINE_DIVIDER = "=" * 72
-RAW_TRACKING_DIRECTORY = Path("data/raw/gradient_sports/tracking")
 
 
 def configure_logging() -> None:
@@ -28,38 +28,6 @@ def configure_logging() -> None:
 
 
 OVERWRITE = True
-
-
-def discover_tracking_files(
-    input_dir: str | Path = RAW_TRACKING_DIRECTORY,
-) -> tuple[tuple[int, Path], ...]:
-    """Discover raw tracking files and their numeric match IDs."""
-    input_directory = Path(input_dir)
-    if not input_directory.is_dir():
-        raise FileNotFoundError(
-            f"Raw tracking directory does not exist: {input_directory}"
-        )
-
-    tracking_files = sorted(input_directory.glob("*.jsonl.bz2"))
-    if not tracking_files:
-        raise FileNotFoundError(
-            f"No raw tracking JSONL.BZ2 files found in: {input_directory}"
-        )
-
-    discovered_files: list[tuple[int, Path]] = []
-    suffix = ".jsonl.bz2"
-    for tracking_path in tracking_files:
-        match_id_text = tracking_path.name.removesuffix(suffix)
-        try:
-            match_id = int(match_id_text)
-        except ValueError as error:
-            raise ValueError(
-                "Raw tracking filenames must be numeric match IDs: "
-                f"{tracking_path.name}"
-            ) from error
-        discovered_files.append((match_id, tracking_path))
-
-    return tuple(sorted(discovered_files))
 
 
 def run_pipeline(

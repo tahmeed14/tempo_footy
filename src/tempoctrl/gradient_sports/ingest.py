@@ -8,6 +8,54 @@ from tempfile import TemporaryDirectory
 import polars as pl
 
 RAW_EVENTS_DIRECTORY = Path("data/raw/gradient_sports/events")
+RAW_TRACKING_DIRECTORY = Path("data/raw/gradient_sports/tracking")
+
+
+def discover_tracking_files(
+    input_dir: str | Path = RAW_TRACKING_DIRECTORY,
+) -> tuple[tuple[int, Path], ...]:
+    """Discover regular tracking files with distinct numeric match IDs.
+
+    Inspect immediate .jsonl.bz2 files without reading their contents.
+    Ignore directories and return paths ordered by numeric match ID.
+    Raise FileNotFoundError for an invalid directory or no input files.
+    Raise ValueError for nonnumeric names or duplicate numeric IDs,
+    including aliases such as 1.jsonl.bz2 and 01.jsonl.bz2.
+    """
+    input_directory = Path(input_dir)
+    if not input_directory.is_dir():
+        raise FileNotFoundError(
+            f"Raw tracking directory does not exist: {input_directory}"
+        )
+    tracking_files = sorted(
+        path for path in input_directory.glob("*.jsonl.bz2")
+        if path.is_file()
+    )
+    if not tracking_files:
+        raise FileNotFoundError(
+            f"No raw tracking JSONL.BZ2 files found in: {input_directory}"
+        )
+
+    discovered_files: list[tuple[int, Path]] = []
+    paths_by_match_id: dict[int, Path] = {}
+    for tracking_path in tracking_files:
+        match_id_text = tracking_path.name.removesuffix(".jsonl.bz2")
+        try:
+            match_id = int(match_id_text)
+        except ValueError as error:
+            raise ValueError(
+                "Raw tracking filenames must be numeric match IDs: "
+                f"{tracking_path.name}"
+            ) from error
+        if match_id in paths_by_match_id:
+            raise ValueError(
+                f"Duplicate raw tracking match ID {match_id}: "
+                f"{paths_by_match_id[match_id]} and {tracking_path}"
+            )
+        paths_by_match_id[match_id] = tracking_path
+        discovered_files.append((match_id, tracking_path))
+
+    return tuple(sorted(discovered_files))
 
 
 def discover_event_files(
