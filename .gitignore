@@ -8,8 +8,6 @@ data/
 notebooks/*
 !notebooks/cmsac_feedback/
 notebooks/cmsac_feedback/*
-!notebooks/cmsac_feedback/possession_viewer.py
-!notebooks/cmsac_feedback/possession_viewer.md
 !notebooks/cmsac_feedback/judge_00_start_here.py
 !notebooks/cmsac_feedback/judge_01_variance.py
 !notebooks/cmsac_feedback/judge_02_archetypes.py

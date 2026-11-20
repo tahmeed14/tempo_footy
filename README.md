@@ -257,6 +257,17 @@ full-sample model inputs required to reproduce the paper results.
 For multiple selected matches, the script runs the event pipeline as one
 batch before running tracking and integration for each match.
 
+## Interactive possession viewer
+
+Run the optional Streamlit application from the repository root:
+
+```bash
+uv run --extra viewer streamlit run apps/possession_viewer.py
+```
+
+See [the app guide](apps/README.md) for required data, playback controls,
+and examples of using the package's renderer without Streamlit.
+
 ## Development and testing environments
 
 ## macOS
