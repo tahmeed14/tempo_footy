@@ -14,19 +14,21 @@ from tempoctrl.gradient_sports.possessions_transform import (
 POSSESSION_ID = "match_team_player_possession_id"
 
 
-def load_possession_index(root: str | Path) -> pl.DataFrame:
+def load_possession_index(data_dir: str | Path) -> pl.DataFrame:
     """Join all player spells to event identities and opponent names.
 
     Use the unfiltered possession summary rather than the model cohort.
     Joins validate cardinality and retain unmatched summaries explicitly.
+    ``data_dir`` contains analysis/, processed/, curated/ and integrated/;
+    it need not be inside a repository checkout. Expand ``~`` in paths.
     """
-    root = Path(root)
+    data_dir = Path(data_dir).expanduser()
     summaries = pl.read_parquet(
-        root / "data/analysis/player_possessions.parquet"
+        data_dir / "analysis/player_possessions.parquet"
     )
     events = (
         pl.scan_parquet(
-            root / "data/processed/gradient_sports/events/*.parquet"
+            data_dir / "processed/gradient_sports/events/*.parquet"
         )
         .filter(pl.col(POSSESSION_ID).is_not_null())
         .group_by("game_id", POSSESSION_ID)
@@ -42,7 +44,7 @@ def load_possession_index(root: str | Path) -> pl.DataFrame:
         .with_columns(pl.col("game_id").cast(summaries.schema["game_id"]))
     )
     roster = pl.read_parquet(
-        root / "data/curated/gradient_sports/metadata_lookup/"
+        data_dir / "curated/gradient_sports/metadata_lookup/"
         "player_game_lookup.parquet"
     ).with_columns(pl.col("game_id").cast(summaries.schema["game_id"]))
     teams = roster.select(

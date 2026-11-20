@@ -7,6 +7,19 @@ uv sync --extra viewer
 uv run --extra viewer streamlit run apps/possession_viewer.py
 ```
 
+Set **Data directory** in the sidebar to the folder containing `analysis/`,
+`processed/`, `curated/`, and `integrated/`. It defaults to this repository's
+`data/` folder, but you can use data stored elsewhere, for example
+`/Volumes/SoccerData` or `~/soccer-data`. Select the data folder itself,
+rather than its parent repository folder. File schemas and subfolder names
+must still match the pipeline outputs listed below.
+
+Relative paths are resolved from the working directory where Streamlit was
+launched. Changing the field loads that directory's catalogue and tracking
+data; cached selections are separated by their resolved paths. If the folder
+or required files are missing, the app displays an error. A blank field asks
+you to enter a directory.
+
 Select **Player Name**, **Opponent Team**, and a possession. Use Play/Pause,
 the previous/next frame buttons, the frame slider, and playback speed.
 Every available tracking frame is included; gaps retain their elapsed time.
@@ -32,7 +45,7 @@ from tempoctrl.visualize.player_possession import (
 )
 
 # Use the match, possession ID, roster shirt number, team side, and FPS
-# from the selected row returned by load_possession_index(repo_root).
+# from the selected row returned by load_possession_index(data_dir).
 frames = load_possession_frames(match_path, possession_id)
 html = visualize_player_possession(
     frames,
@@ -43,12 +56,17 @@ html = visualize_player_possession(
 HTML(html)
 ```
 
-Required existing pipeline outputs:
+Required existing pipeline outputs, relative to **Data directory**:
 
-- `data/analysis/player_possessions.parquet` (all spells, not the model subset)
-- `data/processed/gradient_sports/events/*.parquet`
-- `data/curated/gradient_sports/metadata_lookup/player_game_lookup.parquet`
-- `data/integrated/gradient_sports/<game_id>.parquet`
+- `analysis/player_possessions.parquet` (all spells, not the model subset)
+- `processed/gradient_sports/events/*.parquet`
+- `curated/gradient_sports/metadata_lookup/player_game_lookup.parquet`
+- `integrated/gradient_sports/<game_id>.parquet`
+
+For direct Python use, `load_possession_index(data_dir)` takes this same data
+directory. It previously took the repository root; update direct calls to
+pass the `data/` folder instead. `load_possession_frames()` still takes the
+full path to a single integrated match file.
 
 Only matches with local integrated tracking files are offered. The viewer
 reuses production possession gap filling and synthetic pass endpoints before

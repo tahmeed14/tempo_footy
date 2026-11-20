@@ -67,9 +67,9 @@ def test_catalogue_preserves_unmatched_spells(tmp_path: Path) -> None:
     Components: catalogue event aggregation and validated roster joins.
     Guards against: many-to-many duplication and silent inner-join loss.
     """
-    analysis = tmp_path / "data/analysis"
-    events = tmp_path / "data/processed/gradient_sports/events"
-    roster = tmp_path / "data/curated/gradient_sports/metadata_lookup"
+    analysis = tmp_path / "analysis"
+    events = tmp_path / "processed/gradient_sports/events"
+    roster = tmp_path / "curated/gradient_sports/metadata_lookup"
     for directory in (analysis, events, roster):
         directory.mkdir(parents=True)
     pl.DataFrame({

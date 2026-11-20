@@ -13,7 +13,7 @@ from tempoctrl.gradient_sports.viewer_data import load_possession_frames
 from tempoctrl.gradient_sports.viewer_data import load_possession_index
 from tempoctrl.visualize.player_possession import visualize_player_possession
 
-ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
 
 def main() -> None:
@@ -26,6 +26,14 @@ def main() -> None:
         "Choose a player and opponent, then inspect each possession. "
         "Orange: selected player · Blue: teammates · Red: opponents."
     )
+    directory = st.sidebar.text_input(
+        "Data directory", value=str(DEFAULT_DATA_DIR), key="data_directory",
+        help=(
+            "Folder containing analysis/, processed/, curated/ and "
+            "integrated/. Relative paths use the working directory "
+            "where Streamlit was launched; ~ expands to your home folder."
+        ),
+    )
     if st.sidebar.button("Refresh data"):
         st.cache_data.clear()
 
@@ -34,10 +42,18 @@ def main() -> None:
         load_possession_frames
     )
     try:
-        index = cached_index(ROOT)
+        if not directory.strip():
+            st.info("Enter a data directory to browse possessions.")
+            return
+        data_dir = Path(directory.strip()).expanduser().resolve()
+        if not data_dir.is_dir():
+            raise FileNotFoundError(
+                f"Data directory does not exist: {data_dir}"
+            )
+        index = cached_index(data_dir)
         available = {
             int(p.stem) for p in (
-                ROOT / "data/integrated/gradient_sports"
+                data_dir / "integrated/gradient_sports"
             ).glob("*.parquet") if p.stem.isdigit()
         }
         index = index.filter(pl.col("game_id").is_in(available))
@@ -93,7 +109,7 @@ def main() -> None:
         )
         with st.spinner("Loading possession tracking…"):
             frames = cached_frames(
-                ROOT / "data/integrated/gradient_sports"
+                data_dir / "integrated/gradient_sports"
                 / f"{row['game_id']}.parquet",
                 row["match_team_player_possession_id"],
             )
