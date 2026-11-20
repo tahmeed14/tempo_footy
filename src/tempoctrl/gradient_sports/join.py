@@ -82,6 +82,8 @@ def possession_join(match_id: int | str) -> pl.LazyFrame:
     dtypes because the event dataset is substantially smaller. Reject
     fractional/non-finite floating IDs before casting; allow nulls and
     whole-number floats. Validation stays inside the lazy event query.
+    Check normalized event-key uniqueness before returning the join;
+    tracking rows are read only when the returned query is executed.
     """
     df_events = scan_events(match_id).select(KEEP_EVENT_COLUMNS)
     # df_events = df_events.(
@@ -109,7 +111,23 @@ def possession_join(match_id: int | str) -> pl.LazyFrame:
         )
     df_events = df_events.with_columns(event_key_casts)
 
-    df_out = df_tracking.join(
+    has_duplicate_keys = df_events.select(
+        pl.struct(JOIN_KEYS).is_duplicated().any()
+    ).collect().item()
+    if has_duplicate_keys:
+        error = pl.exceptions.ComputeError(
+            "Event join keys did not fulfill m:1 validation"
+        )
+        try:
+            _save_duplicate_event_join_rows(df_events, match_id)
+        except Exception as diagnostic_error:
+            error.add_note(
+                "Could not save join-validation diagnostics for "
+                f"match {match_id}: {diagnostic_error}"
+            )
+        raise error
+
+    return df_tracking.join(
         df_events,
         on=JOIN_KEYS,
         how="left",
@@ -118,19 +136,6 @@ def possession_join(match_id: int | str) -> pl.LazyFrame:
         nulls_equal=True,
         validate="m:1",
     )
-    try:
-        df_out.select(pl.len()).collect()
-    except pl.exceptions.ComputeError as error:
-        try:
-            _save_duplicate_event_join_rows(df_events, match_id)
-        except Exception as diagnostic_error:
-            error.add_note(
-                "Could not save join-validation diagnostics for "
-                f"match {match_id}: {diagnostic_error}"
-            )
-        raise
-
-    return df_out
 
 
 def possession_load(

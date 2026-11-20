@@ -172,8 +172,8 @@ def test_join_keeps_strict_target_overflow_checks(
     """Reject whole-number IDs outside the tracking key's integer range.
 
     Input is Float64 event data with one key outside Int32 range and
-    Int32 tracking keys. Expect InvalidOperationError instead of wrapping
-    to a different key or converting to null. This catches weakening
+    Int32 tracking keys. Expect InvalidOperationError on overflow,
+    rather than a different key or null. This catches weakening
     strict overflow behavior while accepting legitimate float IDs.
     """
     source = _event_rows().with_columns(pl.lit(invalid).alias(column))
@@ -219,3 +219,185 @@ def test_failed_many_to_one_join_saves_duplicate_event_rows(
         (10514, 10, 100, "OUT", 2),
     ]
     assert diagnostics.schema["join_key_count"] == pl.UInt32
+
+
+def test_join_validation_leaves_tracking_unread_until_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Read tracking once when publishing a validated event join.
+
+    Two unique events enrich three tracking frames, including one
+    unmatched frame. Building the join must read no tracking batches;
+    publishing must read one batch and write three rows with all event
+    columns and frame_number. PASS and SHOT match player 11, while the
+    unmatched frame retains null annotations. This exercises validation,
+    the real left join, and publication, catching a repeated join scan.
+    """
+    monkeypatch.chdir(tmp_path)
+    tracking_reads: list[int] = []
+
+    def record_tracking_read(frame: pl.DataFrame) -> pl.DataFrame:
+        """Record a three-row tracking batch and return it unchanged.
+
+        Expect no calls during validation and one during execution,
+        catching an eager tracking read before publication.
+        """
+        tracking_reads.append(frame.height)
+        return frame
+
+    events = _event_rows()
+    tracking = _tracking_rows().map_batches(record_tracking_read)
+    monkeypatch.setattr(join_module, "scan_events", lambda _: events)
+    monkeypatch.setattr(join_module, "scan_tracking", lambda _: tracking)
+
+    join_module.possession_join(10514)
+    assert tracking_reads == []
+
+    target = join_module.possession_load(10514)
+    result = pl.read_parquet(target)
+
+    assert tracking_reads == [3]
+    assert result.height == 3
+    assert set(result.columns) == {
+        *join_module.KEEP_EVENT_COLUMNS, "frame_number",
+    }
+    assert result.sort("frame_number").select(
+        "frame_number", "game_event_type", "player_id"
+    ).rows() == [(1, "PASS", 11), (2, "SHOT", 11), (3, None, None)]
+
+
+@pytest.mark.parametrize("null_possession", [False, True])
+@pytest.mark.parametrize("string_keys", [False, True])
+def test_duplicate_normalized_event_keys_fail_without_reading_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    null_possession: bool,
+    string_keys: bool,
+) -> None:
+    """Reject duplicate normalized keys, including null-key groups.
+
+    Three events include two identical composite keys, optionally with
+    null possession IDs or differently formatted String event IDs that
+    both normalize to 10. Expect a validation error and exactly the two
+    offending diagnostic rows without reading tracking. This catches
+    checking raw keys, ignoring null groups, or executing the full join.
+    """
+    events = _event_rows(duplicate=True)
+    if null_possession:
+        events = events.with_columns(
+            pl.Series("possession_event_id", [None, None, 200], pl.Int64)
+        )
+    if string_keys:
+        events = events.with_columns(
+            pl.Series("game_event_id", ["010", "10", "20"])
+        )
+
+    def fail_tracking_read(frame: pl.DataFrame) -> pl.DataFrame:
+        """Fail on any tracking batch during invalid-event validation.
+
+        Input would be three tracking rows; expect no calls because
+        duplicate events must fail first. Catch unnecessary join work.
+        """
+        raise AssertionError("Tracking must remain unread")
+
+    tracking = _tracking_rows().map_batches(fail_tracking_read)
+    monkeypatch.setattr(join_module, "scan_events", lambda _: events)
+    monkeypatch.setattr(join_module, "scan_tracking", lambda _: tracking)
+    monkeypatch.setattr(join_module, "JOIN_ISSUES_DIR", tmp_path)
+
+    with pytest.raises(pl.exceptions.ComputeError, match="m:1 validation"):
+        join_module.possession_join(10514)
+
+    result = pl.read_parquet(
+        tmp_path / "10514_duplicate_event_rows.parquet"
+    )
+    assert result.select("game_event_id", "join_key_count").rows() == [
+        (10, 2), (10, 2),
+    ]
+    assert result["possession_event_id"].to_list() == (
+        [None, None] if null_possession else [100, 100]
+    )
+
+
+@pytest.mark.parametrize("distinct_key", join_module.JOIN_KEYS)
+def test_uniqueness_check_uses_the_complete_composite_key(
+    monkeypatch: pytest.MonkeyPatch,
+    distinct_key: str,
+) -> None:
+    """Accept event pairs differing in any one composite-key column.
+
+    Two events share two key values and differ in the chosen third key.
+    Three tracking frames must still yield three rows, with only frame 1
+    matching PASS/player 11 and the others unmatched. This catches
+    omitting a key and falsely rejecting legitimate unique events.
+    """
+    events = _event_rows(duplicate=True).head(2).with_columns(
+        pl.col(distinct_key) + pl.int_range(0, pl.len())
+    )
+    monkeypatch.setattr(join_module, "scan_events", lambda _: events)
+    monkeypatch.setattr(
+        join_module, "scan_tracking", lambda _: _tracking_rows()
+    )
+
+    result = join_module.possession_join(10514).collect()
+
+    assert result.sort("frame_number").select(
+        "frame_number", "game_event_type", "player_id"
+    ).rows() == [(1, "PASS", 11), (2, None, None), (3, None, None)]
+
+
+def test_empty_events_preserve_all_unmatched_tracking_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allow an empty event table and preserve tracking rows and schema.
+
+    Zero typed events and three tracking frames must yield three rows
+    with null event annotations and every selected event column. This
+    catches rejecting an empty uniqueness check or dropping tracking.
+    """
+    events = _event_rows().head(0)
+    monkeypatch.setattr(join_module, "scan_events", lambda _: events)
+    monkeypatch.setattr(
+        join_module, "scan_tracking", lambda _: _tracking_rows()
+    )
+
+    result = join_module.possession_join(10514).collect()
+
+    assert set(result.columns) == {
+        *join_module.KEEP_EVENT_COLUMNS, "frame_number",
+    }
+    assert result.sort("frame_number").select(
+        "frame_number", "game_event_type", "player_id"
+    ).rows() == [(1, None, None), (2, None, None), (3, None, None)]
+
+
+def test_diagnostic_failure_preserves_duplicate_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Retain the duplicate-key error if saving diagnostics fails.
+
+    Three events contain a duplicate key, and the diagnostic directory
+    is blocked by a regular file. Expect the original validation error
+    with a diagnostic-failure note, catching a masked validation error.
+    """
+    blocked_directory = tmp_path / "blocked"
+    blocked_directory.write_text("existing file")
+    events = _event_rows(duplicate=True)
+    monkeypatch.setattr(join_module, "scan_events", lambda _: events)
+    monkeypatch.setattr(
+        join_module, "scan_tracking", lambda _: _tracking_rows()
+    )
+    monkeypatch.setattr(join_module, "JOIN_ISSUES_DIR", blocked_directory)
+
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="m:1 validation"
+    ) as error:
+        join_module.possession_join(10514)
+
+    assert any(
+        "Could not save join-validation diagnostics" in note
+        for note in error.value.__notes__
+    )
+    assert blocked_directory.read_text() == "existing file"
