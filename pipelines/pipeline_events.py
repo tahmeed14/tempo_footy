@@ -1,6 +1,7 @@
 """Build processed event datasets for configured matches."""
 
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 from time import perf_counter
 
@@ -10,12 +11,16 @@ from tempoctrl.gradient_sports.event_transform import (
     cleanup_events,
     transform_events,
 )
-from tempoctrl.gradient_sports.ingest import read_events
+from tempoctrl.gradient_sports.ingest import (
+    discover_event_files,
+    scan_events,
+    stage_events,
+)
 from tempoctrl.pipeline_runtime import format_pipeline_runtime
 
 logger = logging.getLogger(__name__)
 PIPELINE_DIVIDER = "=" * 72
-RAW_EVENTS_DIRECTORY = Path("data/raw/gradient_sports/events")
+OVERWRITE_STAGE = False
 
 
 def configure_logging() -> None:
@@ -26,47 +31,63 @@ def configure_logging() -> None:
     )
 
 
-def discover_event_files(
-    input_dir: str | Path = RAW_EVENTS_DIRECTORY,
-) -> tuple[tuple[int, Path], ...]:
-    """Discover raw event files and their numeric match IDs."""
-    input_directory = Path(input_dir)
-    if not input_directory.is_dir():
-        raise FileNotFoundError(
-            f"Raw event directory does not exist: {input_directory}"
-        )
-
-    event_files = sorted(input_directory.glob("*.json"))
-    if not event_files:
-        raise FileNotFoundError(
-            f"No raw event JSON files found in: {input_directory}"
-        )
-
-    discovered_files: list[tuple[int, Path]] = []
-    for event_path in event_files:
-        try:
-            match_id = int(event_path.stem)
-        except ValueError as error:
-            raise ValueError(
-                "Raw event filenames must be numeric match IDs: "
-                f"{event_path.name}"
-            ) from error
-        discovered_files.append((match_id, event_path))
-
-    return tuple(sorted(discovered_files))
-
-
 def run_pipeline(
-    match_id: int,
-    event_path: str | Path | None = None,
-) -> tuple[Path, Path]:
-    """Build processed event data for one match."""
-    input_path = (
-        Path(event_path)
-        if event_path is not None
-        else RAW_EVENTS_DIRECTORY / f"{match_id}.json"
-    )
-    df = read_events(input_path)
+    match_id: int | Sequence[int] | None = None,
+    event_path: str | Path | Sequence[str | Path] | None = None,
+    *,
+    overwrite_stage: bool = OVERWRITE_STAGE,
+) -> tuple[Path, ...]:
+    """Stage selected matches and process them together as one batch.
+
+    Args:
+        match_id: One match ID, a sequence, or None to discover all raw
+            event files. Explicit match IDs must be unique.
+        event_path: Optional source JSON path or matching sequence of
+            paths. Requires explicit match IDs; paths follow ID order.
+        overwrite_stage: Force replacement of selected staged files.
+
+    Returns:
+        Event paths ordered by match ID, then the shared lookup path.
+        A single-match call retains its two-path return value.
+
+    Raises:
+        ValueError: If IDs are empty or repeated, path counts differ, or
+            custom paths are supplied without explicit IDs.
+
+    """
+    if match_id is None:
+        if event_path is not None:
+            raise ValueError("event_path requires explicit match IDs")
+        event_files = discover_event_files()
+    else:
+        match_ids = (
+            (match_id,) if isinstance(match_id, int) else tuple(match_id)
+        )
+        if not match_ids:
+            raise ValueError("At least one match ID is required")
+        if len(set(match_ids)) != len(match_ids):
+            raise ValueError("Selected match IDs must be unique")
+        if event_path is None:
+            raw_paths = (None,) * len(match_ids)
+        elif isinstance(event_path, (str, Path)):
+            raw_paths = (event_path,)
+        else:
+            raw_paths = tuple(event_path)
+        if len(raw_paths) != len(match_ids):
+            raise ValueError("Match ID and event path counts must match")
+        event_files = tuple(zip(match_ids, raw_paths, strict=True))
+
+    staged_paths = []
+    for selected_id, raw_path in event_files:
+        staged_path = stage_events(
+            selected_id,
+            overwrite=overwrite_stage,
+            raw_path=raw_path,
+        )
+        logger.info("Loading staged event file: %s", staged_path)
+        staged_paths.append(staged_path)
+
+    df = scan_events(staged_paths).collect()
     df = transform_events(df)
     df = features_events(df)
     df = cleanup_events(df)
@@ -84,9 +105,7 @@ def main() -> None:
     logger.info(PIPELINE_DIVIDER)
     started_at = perf_counter()
     try:
-        for match_id, event_path in discover_event_files():
-            logger.info("Processing event file: %s", event_path)
-            run_pipeline(match_id, event_path)
+        run_pipeline()
     finally:
         logger.info(
             "Event pipeline runtime: %s",

@@ -5,23 +5,40 @@ data/
 *__pycache__*
 *.py[cod]
 
-notebooks/
+notebooks/*
+!notebooks/cmsac_feedback/
+notebooks/cmsac_feedback/*
+!notebooks/cmsac_feedback/judge_00_start_here.py
+!notebooks/cmsac_feedback/judge_01_variance.py
+!notebooks/cmsac_feedback/judge_02_archetypes.py
+!notebooks/cmsac_feedback/judge_03_repeatability.py
+!notebooks/cmsac_feedback/judge_04_variability_success.py
+!notebooks/cmsac_feedback/judge_05_tempo_context.py
+!notebooks/research_investigations/
+notebooks/research_investigations/*
+!notebooks/research_investigations/ball_interpolation_model_comparison.py
+!notebooks/research_investigations/ball_interpolation_model_comparison_plan.md
+!notebooks/research_investigations/ball_interpolation_development_findings.md
 
 .DS_Store
 # Environment
 .venv/
 env/
+AGENTS.md
 
 .pytest_cache/
 
 # dev scripts
 *dev*.py
+!tests/**/test_dev*.py
 
 todo/
 
 # results large files
 paper/results/*.nc
+paper/results/bst_distribution_comparison/
 
-tests/
 src/tempoctrl/reproduce_model.ipynb
 src/tempoctrl/reproduce_visuals.ipynb
+
+temp.py

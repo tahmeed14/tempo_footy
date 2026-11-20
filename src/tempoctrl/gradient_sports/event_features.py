@@ -7,18 +7,15 @@ import polars as pl
 def create_team_scores(df_in: pl.DataFrame) -> pl.DataFrame:
     """Compute cumulative home and away scores for each event.
 
-    Calculate the running score for both teams.
+    Calculate running scores independently within each game in
+    ``event_number`` order. Preserve the input rows and their order.
 
     Args:
-        df_in: Event data containing ``event_number``, ``ge_endtype``, and
+        df_in: Event data containing ``gameid``, ``event_number``, and
             ``ge_outtype``.
 
     Returns:
-        Events through the end of play with cumulative score columns for
-        the home and away teams.
-
-    Raises:
-        ValueError: If the data does not contain an end-of-play event.
+        All input events with cumulative home and away score columns.
 
     """
     score_expressions = [
@@ -26,6 +23,7 @@ def create_team_scores(df_in: pl.DataFrame) -> pl.DataFrame:
         .then(1)
         .otherwise(0)
         .cum_sum()
+        .over("gameid", order_by="event_number")
         .alias(score_column)
         for team_code, score_column in (
             ("H", "home_score"),
@@ -42,6 +40,7 @@ def create_match_scores(df_in: pl.DataFrame) -> pl.DataFrame:
     Calculate the goal difference for the in-possession team, then label
     that team as winning, drawing, or losing. Rows without a home-team
     indicator retain null values for both game-state columns.
+    Accept Boolean and entirely Null-typed home-team columns.
 
     Gradient Sports uses homeTeam to specify which team is associated
     with the possession event. The game-state columns are computed from
@@ -59,10 +58,11 @@ def create_match_scores(df_in: pl.DataFrame) -> pl.DataFrame:
 
     """
     home_goal_difference = pl.col("home_score") - pl.col("away_score")
+    home_team = pl.col("ge_hometeam").cast(pl.Boolean)
     goal_difference = (
-        pl.when(pl.col("ge_hometeam"))
+        pl.when(home_team)
         .then(home_goal_difference)
-        .when(~pl.col("ge_hometeam"))
+        .when(~home_team)
         .then(-home_goal_difference)
         .otherwise(None)
     )
@@ -99,12 +99,21 @@ def add_game_state_features(df_in: pl.DataFrame) -> pl.DataFrame:
 
 # Possession Player Features
 def create_num_challenges(df_in: pl.DataFrame) -> pl.DataFrame:
-    """Count defender challenges for each player possession."""
+    """Count challenges per match and identified player possession.
+
+    Count across game events within each player possession. Rows with a
+    null player-possession ID retain a null count because their
+    possession is unknown. Preserve every input row and its order.
+    """
     return df_in.with_columns(
-        pl.col("pe_possessioneventtype")
-        .eq("CH")
-        .sum()
-        .over(["gameeventid", "match_team_player_possession_id"])
+        pl.when(pl.col("match_team_player_possession_id").is_not_null())
+        .then(
+            pl.col("pe_possessioneventtype")
+            .eq("CH")
+            .sum()
+            .over("gameid", "match_team_player_possession_id")
+        )
+        .otherwise(None)
         .alias("defender_num_challenges"),
     )
 
@@ -128,9 +137,6 @@ def add_possession_player_features(df_in: pl.DataFrame) -> pl.DataFrame:
 
 def features_events(df_in: pl.DataFrame) -> pl.DataFrame:
     """Add all derived event features."""
-    df_out = add_game_state_features(df_in)
-    df_out = add_possession_player_features(df_out)
-
     return df_in.pipe(add_game_state_features).pipe(
         add_possession_player_features
     )

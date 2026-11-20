@@ -61,6 +61,11 @@ dependencies = [
     "yarl==1.22.0",
 ]
 
+[project.optional-dependencies]
+viewer = [
+    "streamlit>=1.67,<2",
+]
+
 [dependency-groups]
 dev = [
     "ipykernel>=7.1.0",
@@ -69,7 +74,9 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "--import-mode=importlib"
 
 [build-system]
-requires = ["uv_build>=0.12.5,<0.13"]
+requires = ["uv_build>=0.13.5,<0.14"]
 build-backend = "uv_build"

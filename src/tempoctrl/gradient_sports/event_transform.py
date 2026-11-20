@@ -39,16 +39,16 @@ POSSESSION_EVENTS_COLUMNS = (
     "passOutcomeType",
 )
 
-# For ge_setpiecetype
+# Reclassified ge_setpiecetype labels used by possession detection.
 DEAD_BALL_SET_PIECE_TYPES = (
-    "C",  # corner
-    "D",  # drop ball
-    "F",  # free kick
-    "G",  # goal kick
-    "K",  # kickoff
-    "P",  # open play
-    "T",
-)  # throw in
+    "Corner",
+    "Drop Kick",
+    "Free Kick",
+    "Goal Kick",
+    "Kickoff",
+    "Penalty",
+    "Throw In",
+)
 
 # For ge_gameeventtype
 PAUSE_EVENTS = ("SUB", "ON", "OFF", "OUT", "END")
@@ -213,19 +213,19 @@ def select_events_columns(df_in: pl.DataFrame) -> pl.DataFrame:
 
 
 def drop_pen_shootouts(df_in: pl.DataFrame) -> pl.DataFrame:
-    """Remove shootout events occurring after the end of normal play.
+    """Remove events after the match ends before a penalty shootout.
 
     Find the last event in each match where ``ge_gameeventtype`` is
     ``"END"`` and ``ge_endtype`` is ``"G"``. Keep that event and every
-    earlier event in the match. If a match has no qualifying end event,
-    retain all of its rows.
+    earlier event, including extra time when played. If a match has no
+    qualifying end event, retain all of its rows.
 
     Args:
         df_in: Event data containing ``gameid``, ``event_number``,
             ``ge_gameeventtype``, and ``ge_endtype``.
 
     Returns:
-        Event data through the end of normal play for each match.
+        Event data through each match's final pre-shootout end marker.
 
     """
     normal_time_ended = (pl.col("ge_gameeventtype") == "END") & (
@@ -245,47 +245,77 @@ def drop_pen_shootouts(df_in: pl.DataFrame) -> pl.DataFrame:
 
 
 def reclassify_ballheight(df_in: pl.DataFrame) -> pl.DataFrame:
-    """Reclassify ball-height values."""
+    """Reclassify ball heights, mapping nulls and unknowns to N/A.
+
+    Accept String and entirely Null-typed source columns.
+    """
     return df_in.with_columns(
         pl.col("it_initialheighttype")
+        .cast(pl.String)
         .replace_strict(BALL_HEIGHT_MAPPER, default="N/A")
         .alias("first_touch_ballheight")
     ).drop("it_initialheighttype")
 
 
 def reclassify_pressuretype(df_in: pl.DataFrame) -> pl.DataFrame:
-    """Reclassify pressure-type values."""
+    """Reclassify pressure, using N/A for entirely Null-typed columns.
+
+    String-typed nulls and unknown codes retain the No Pressure default.
+    Treat the two source column dtypes independently.
+    """
     return df_in.with_columns(
-        pl.col("pe_pressuretype")
-        .replace_strict(PRESSURE_MAPPER, default="No Pressure")
-        .alias("defender_pressure_type"),
-        pl.col("it_initialpressuretype")
-        .replace_strict(PRESSURE_MAPPER, default="No Pressure")
-        .alias("first_touch_defender_pressure_type"),
+        (
+            pl.lit("N/A")
+            if df_in.schema[source] == pl.Null
+            else pl.col(source).replace_strict(
+                PRESSURE_MAPPER, default="No Pressure"
+            )
+        ).alias(target)
+        for source, target in (
+            ("pe_pressuretype", "defender_pressure_type"),
+            ("it_initialpressuretype", "first_touch_defender_pressure_type"),
+        )
     ).drop(["it_initialpressuretype", "pe_pressuretype"])
 
 
 def reclassify_firsttouch(df_in: pl.DataFrame) -> pl.DataFrame:
-    """Reclassify first-touch values."""
-    return df_in.with_columns(
-        pl.col("it_initialbodytype")
+    """Reclassify first-touch values, including Null-typed columns.
+
+    Entirely Null-typed columns, String-typed nulls, and unknown codes
+    map to N/A.
+    """
+    bodypart = (
+        pl.lit("N/A")
+        if df_in.schema["it_initialbodytype"] == pl.Null
+        else pl.col("it_initialbodytype")
         .replace_strict(BODYPART_MAPPER, default="N/A")
         .fill_null("Not available")
-        .alias("first_touch_bodypart")
+    )
+    return df_in.with_columns(
+        bodypart.alias("first_touch_bodypart")
     ).drop("it_initialbodytype")
 
 
 def reclassify_linesbrokentype(df_in: pl.DataFrame) -> pl.DataFrame:
-    """Reclassify lines-broken values."""
-    return df_in.with_columns(
-        pl.col("pe_linesbrokentype")
+    """Reclassify lines broken, using N/A for Null-typed columns.
+
+    String-typed nulls and unknown codes retain the literal None label.
+    """
+    lines_broken = (
+        pl.lit("N/A")
+        if df_in.schema["pe_linesbrokentype"] == pl.Null
+        else pl.col("pe_linesbrokentype")
         .replace_strict(LINESBROKEN_MAPPER, default="None")
         .fill_null("None")
-        .alias("lines_broken_type")
+    )
+    return df_in.with_columns(
+        lines_broken.alias("lines_broken_type")
     ).drop("pe_linesbrokentype")
 
 
-def reclassify_period(df_in: pl.LazyFrame | pl.DataFrame) -> pl.DataFrame:
+def reclassify_period(
+    df_in: pl.LazyFrame | pl.DataFrame,
+) -> pl.LazyFrame | pl.DataFrame:
     """Reclassify match-period values."""
     return df_in.with_columns(
         pl.col("ge_period")
@@ -296,9 +326,13 @@ def reclassify_period(df_in: pl.LazyFrame | pl.DataFrame) -> pl.DataFrame:
 
 
 def rename_classes_setpieces(df_in: pl.DataFrame) -> pl.DataFrame:
-    """Rename set-piece classes."""
+    """Rename set-piece classes, mapping nulls and unknowns to N/A.
+
+    Accept String and entirely Null-typed source columns.
+    """
     return df_in.with_columns(
         pl.col("ge_setpiecetype")
+        .cast(pl.String)
         .replace_strict(SETPIECE_MAPPER, default="N/A")
         .fill_null("Not available")
         # .alias("set_piece_type")
@@ -314,8 +348,8 @@ def drop_foul_events(df_in: pl.DataFrame) -> pl.DataFrame:
     for dissent are added as two separate fouls. The main foul
     is added on the possession event where it happened, and
     additional fouls are added as a separate row after the next
-    OUT events. Additional fouls have gameEventId "FOUL" and
-    possessionEventId "FO" even though technically they are not
+    OUT events. Additional fouls have gameEventType "FOUL" and
+    possessionEventType "FO" even though technically they are not
     separate events.
 
     Null and all other game-event types are retained.
@@ -331,6 +365,8 @@ def create_team_possession_flag(df_in: pl.DataFrame) -> pl.DataFrame:
     change, dead-ball set piece, kickoff, or first non-pause event after
     an ``OUT`` starts a possession. Pause rows remain in the result but
     are never flagged because they have no possession of their own.
+    Expect set-piece labels from ``rename_classes_setpieces``, such as
+    ``Free Kick``, rather than raw provider codes.
 
     Args:
         df_in: Event data containing ``ge_teamid``, ``gameid``,
@@ -453,8 +489,8 @@ def create_player_possession_id(df_in: pl.DataFrame) -> pl.DataFrame:
         df_in: Event data containing player and team-possession fields.
 
     Returns:
-        Event data with an ``individual_possession_id`` column, without
-        temporary player-possession columns.
+        Event data with an ``match_team_player_possession_id`` column, 
+        without temporary player-possession columns.
 
     """
     player_has_team_possession = (
@@ -579,10 +615,9 @@ def remove_event_prefixes(df_in: pl.DataFrame) -> pl.DataFrame:
 
 
 def organize_event_columns(df_in: pl.DataFrame) -> pl.DataFrame:
-    """Filter valid possessions and arrange final event columns."""
+    """Finalize event column arrangement."""
     return (
         df_in
-        # .filter(pl.col("match_team_possession_id").is_not_null())
         .select(
             *FINALIZE_ORDER,
             pl.exclude(*FINALIZE_ORDER, *FINALIZE_EXCLUDE),

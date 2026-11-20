@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 PIPELINE_DIVIDER = "=" * 72
 PROCESSED_EVENTS_DIRECTORY = Path("data/processed/gradient_sports/events")
 PROCESSED_TRACKING_DIRECTORY = Path("data/processed/gradient_sports/tracking")
+OVERWRITE = True
 
 
 def configure_logging() -> None:
@@ -21,14 +22,15 @@ def configure_logging() -> None:
     )
 
 
-OVERWRITE = True
-
-
 def _discover_processed_match_ids(
     input_dir: str | Path,
     dataset_name: str,
 ) -> set[int]:
-    """Discover numeric match IDs from processed parquet filenames."""
+    """Discover regular Parquets with distinct canonical numeric names.
+
+    Reject duplicate numeric IDs and noncanonical spellings such as
+    01.parquet because loaders resolve match 1 to 1.parquet.
+    """
     input_directory = Path(input_dir)
     if not input_directory.is_dir():
         raise FileNotFoundError(
@@ -36,30 +38,46 @@ def _discover_processed_match_ids(
             f"{input_directory}"
         )
 
-    parquet_files = sorted(input_directory.glob("*.parquet"))
+    parquet_files = sorted(
+        path for path in input_directory.glob("*.parquet") if path.is_file()
+    )
     if not parquet_files:
         raise FileNotFoundError(
             f"No processed {dataset_name} parquet files found in: "
             f"{input_directory}"
         )
 
-    match_ids: set[int] = set()
+    paths_by_match_id: dict[int, Path] = {}
     for parquet_path in parquet_files:
         try:
-            match_ids.add(int(parquet_path.stem))
+            match_id = int(parquet_path.stem)
         except ValueError as error:
             raise ValueError(
                 f"Processed {dataset_name} filenames must be numeric "
                 f"match IDs: {parquet_path.name}"
             ) from error
-    return match_ids
+        if match_id in paths_by_match_id:
+            raise ValueError(
+                f"Duplicate processed {dataset_name} match ID {match_id}: "
+                f"{paths_by_match_id[match_id]} and {parquet_path}"
+            )
+        paths_by_match_id[match_id] = parquet_path
+
+    for match_id, parquet_path in paths_by_match_id.items():
+        expected_name = f"{match_id}.parquet"
+        if parquet_path.name != expected_name:
+            raise ValueError(
+                f"Noncanonical processed {dataset_name} filename: "
+                f"{parquet_path}; expected {expected_name}"
+            )
+    return set(paths_by_match_id)
 
 
 def discover_match_ids(
     events_dir: str | Path = PROCESSED_EVENTS_DIRECTORY,
     tracking_dir: str | Path = PROCESSED_TRACKING_DIRECTORY,
 ) -> tuple[int, ...]:
-    """Discover matches available in both processed input directories."""
+    """Discover matching sets of canonical processed match files."""
     event_match_ids = _discover_processed_match_ids(
         events_dir,
         "event",
@@ -80,9 +98,19 @@ def discover_match_ids(
     return tuple(sorted(event_match_ids))
 
 
-def run_pipeline(match_id: int) -> Path:
-    """Build one integrated match dataset and log its output path."""
-    output_path = possession_load(match_id, overwrite=OVERWRITE)
+def run_pipeline(match_id: int, *, overwrite: bool = OVERWRITE) -> Path:
+    """Build one integrated match dataset and log its output path.
+
+    Args:
+        match_id: Match identifier used for processed inputs and output.
+        overwrite: Replace an existing integrated output when True.
+            When False, reuse an existing file without reading inputs.
+            Missing outputs are created regardless of this option.
+
+    Returns:
+        The integrated match Parquet path.
+    """
+    output_path = possession_load(match_id, overwrite=overwrite)
     logger.info("Integration pipeline output: %s", output_path)
     return output_path
 

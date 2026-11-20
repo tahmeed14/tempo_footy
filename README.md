@@ -107,6 +107,34 @@ interest and use the selected-match pipeline described below. Each selected
 match must still have matching event, tracking, metadata, and roster files in
 the required raw-data directories.
 
+### Managing generated data
+
+Inspect disk usage from the repository root:
+
+```bash
+du -sh data/*
+du -sh data/staged/gradient_sports/*
+du -sh data/processed/gradient_sports/*
+```
+
+Raw, staged, processed, and integrated data are separate retained layers.
+Repeated runs replace selected per-match outputs rather than creating a new
+version for every run. Keeping all layers still requires substantial space.
+
+Keep the original raw data, curated metadata, final analysis inputs, fitted
+models, and paper outputs needed for reproducibility. Treat staged data as a
+rebuildable cache: removing an unused stage saves space but makes its next
+run parse the raw source again. After downstream outputs are verified,
+processed tracking and integrated snapshots can also be removed and rebuilt
+from retained upstream inputs. Keep only active investigation subsets under
+`data/investigate/`, and archive completed investigations outside the working
+repository when they are still useful.
+
+Use selected-match runs during development to limit how many large tracking
+artifacts are created. `.gitignore` prevents generated data from entering Git;
+it does not reclaim local disk space. Pipeline runs do not automatically
+delete unrelated match files or completed investigations.
+
 ## Reproducible pipeline
 
 ### 1. Run the full development pipeline
@@ -123,6 +151,70 @@ to the standard directories under `data/curated`, `data/staged`,
 `data/processed`, `data/integrated`, and `data/analysis`.
 
 The run time is dependent on the number of matches being processed.
+
+The event pipeline stages each selected raw JSON file, then scans and
+processes the selected matches together. It writes one processed event file
+per match to `data/processed/gradient_sports/events/<match_id>.parquet` and
+updates the shared possession lookup once per batch at
+`data/curated/gradient_sports/possession_lookup/match_possession_lookup.parquet`.
+These destinations and event schemas remain compatible with downstream
+tracking integration and model-data preparation.
+
+To run only the event pipeline for all discovered raw event files:
+
+```bash
+uv run python pipelines/pipeline_events.py
+```
+
+For one match or an explicit subset, call it from Python:
+
+```python
+from pipelines.pipeline_events import run_pipeline
+
+run_pipeline(10517)
+run_pipeline([10516, 10517])
+run_pipeline([10516, 10517], overwrite_stage=True)
+```
+
+By default, missing or stale staged files are created or refreshed, and
+current staged files are reused. `overwrite_stage=True` forces restaging.
+Event stages record the source's resolved path, modification time, and byte
+size in their Parquet metadata. A changed source or unreadable cache is
+restaged; legacy stages without this metadata are rebuilt once. Replacements
+are written and validated in a temporary directory before replacing the
+current file. Temporary files are cleaned after success or handled failures,
+and previous stage versions are not retained.
+
+Processed event files are regenerated for selected matches; unrelated event
+files and possession lookup rows are preserved.
+All event files and the updated lookup are written to temporary locations
+and checked against their source data before publication. Match files are
+replaced first and the shared lookup last. Handled replacement failures
+restore previous outputs; temporary files and backups are cleaned after
+success or successful rollback. If restoration itself fails, recovery copies
+are retained and their locations are attached to the error. Each replacement
+is atomic, but the full batch is not a transaction for process crashes or
+concurrent readers and writers.
+Temporary-directory cleanup attempts every directory. Cleanup failures log
+the leftover paths without failing an already published batch. If a write
+or publication error is active, cleanup failures are attached as notes to
+that original error.
+
+Tracking stages also record the resolved source path, modification time,
+and byte size in their Parquet metadata. Missing or changed provenance,
+unreadable caches, and conflicting match IDs trigger restaging. Existing
+tracking stages without provenance are rebuilt once, then reused on later
+runs. Source checks use these file attributes rather than a content hash.
+Tracking stages are written to temporary files beside their destination.
+Their match identity is checked before atomic replacement, so failed writes
+or replacements preserve the previous stage. Temporary files are removed
+after success or handled failures.
+Processed tracking outputs also use temporary writes and schema validation
+before atomic replacement. With processed overwrite disabled, existing
+outputs are reused; missing outputs are still created.
+Integrated match files likewise use temporary writes and schema validation
+before atomic replacement, preserving prior outputs after handled write or
+replacement failures.
 
 ### 2. Reproduce the model dataframe
 
@@ -177,6 +269,20 @@ This option is useful for **only** for development and testing when running the 
 64-match workflow would require too much storage or processing time. Selected-
 match outputs are written under `data/investigate/` and do not replace the
 full-sample model inputs required to reproduce the paper results. 
+
+For multiple selected matches, the script runs the event pipeline as one
+batch before running tracking and integration for each match.
+
+## Interactive possession viewer
+
+Run the optional Streamlit application from the repository root:
+
+```bash
+uv run --extra viewer streamlit run apps/possession_viewer.py
+```
+
+See [the app guide](apps/README.md) for required data, playback controls,
+and examples of using the package's renderer without Streamlit.
 
 ## Development and testing environments
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from time import perf_counter
 
 from tempoctrl.gradient_sports.ingest import (
+    discover_tracking_files,
     resolve_tracking_paths,
     scan_tracking,
     stage_tracking,
@@ -16,7 +17,8 @@ from tempoctrl.pipeline_runtime import format_pipeline_runtime
 
 logger = logging.getLogger(__name__)
 PIPELINE_DIVIDER = "=" * 72
-RAW_TRACKING_DIRECTORY = Path("data/raw/gradient_sports/tracking")
+OVERWRITE_STAGE = False
+OVERWRITE_PROCESSED = True
 
 
 def configure_logging() -> None:
@@ -27,51 +29,36 @@ def configure_logging() -> None:
     )
 
 
-OVERWRITE = True
-
-
-def discover_tracking_files(
-    input_dir: str | Path = RAW_TRACKING_DIRECTORY,
-) -> tuple[tuple[int, Path], ...]:
-    """Discover raw tracking files and their numeric match IDs."""
-    input_directory = Path(input_dir)
-    if not input_directory.is_dir():
-        raise FileNotFoundError(
-            f"Raw tracking directory does not exist: {input_directory}"
-        )
-
-    tracking_files = sorted(input_directory.glob("*.jsonl.bz2"))
-    if not tracking_files:
-        raise FileNotFoundError(
-            f"No raw tracking JSONL.BZ2 files found in: {input_directory}"
-        )
-
-    discovered_files: list[tuple[int, Path]] = []
-    suffix = ".jsonl.bz2"
-    for tracking_path in tracking_files:
-        match_id_text = tracking_path.name.removesuffix(suffix)
-        try:
-            match_id = int(match_id_text)
-        except ValueError as error:
-            raise ValueError(
-                "Raw tracking filenames must be numeric match IDs: "
-                f"{tracking_path.name}"
-            ) from error
-        discovered_files.append((match_id, tracking_path))
-
-    return tuple(sorted(discovered_files))
-
-
 def run_pipeline(
     match_id: int,
     tracking_path: str | Path | None = None,
+    *,
+    overwrite_stage: bool = OVERWRITE_STAGE,
+    overwrite_processed: bool = OVERWRITE_PROCESSED,
 ) -> tuple[Path, Path]:
-    """Build processed tracking data for one match."""
+    """Build processed tracking data with independent overwrite options.
+
+    Args:
+        match_id: Match identifier used for staged and processed files.
+        tracking_path: Optional custom raw tracking JSONL.BZ2 path.
+        overwrite_stage: Force restaging even when the cache is current.
+            Missing or stale stages are rebuilt regardless of this flag.
+        overwrite_processed: Replace an existing processed output.
+            Missing processed outputs are written even when False.
+
+    Returns:
+        The staged path followed by the processed output path.
+
+    Restaging with overwrite_processed=False preserves any existing
+    processed file. Enable both options to rebuild both retained layers.
+    """
     raw_path, expected_staged_path = resolve_tracking_paths(
         match_id,
         tracking_path,
     )
-    if tracking_stage_is_current(match_id, raw_path=raw_path):
+    if tracking_stage_is_current(
+        match_id, overwrite=overwrite_stage, raw_path=raw_path
+    ):
         logger.info(
             "Loading staged tracking file: %s",
             expected_staged_path,
@@ -82,13 +69,15 @@ def run_pipeline(
             raw_path,
         )
 
-    staged_path = stage_tracking(match_id, raw_path=tracking_path)
+    staged_path = stage_tracking(
+        match_id, overwrite=overwrite_stage, raw_path=tracking_path
+    )
     df_out = scan_tracking(staged_path)
     df_out = transform_tracking(df_out)
     processed_path = load_tracking(
         df_out,
         match_id,
-        overwrite=OVERWRITE,
+        overwrite=overwrite_processed,
     )
     output_paths = staged_path, processed_path
     for output_path in output_paths:
