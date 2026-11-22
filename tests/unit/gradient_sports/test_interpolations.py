@@ -3,6 +3,7 @@
 import numpy as np
 import polars as pl
 import pytest
+from polars.testing import assert_series_equal
 
 from tempoctrl.gradient_sports.interpolations import (
     _CAN_IMPUTE_COLUMN,
@@ -347,9 +348,9 @@ def test_positive_integer_gap_limits_preserve_short_gap_results(
     """Accept Python and NumPy integer frame limits without changing data.
 
     Input is one missing ball between frames 10 and 12 in possession P.
-    Expect x=2, y=4 and is_imputed=True at frame 11; keep anchors intact.
-    Catch rejecting scientific integer scalars or changing
-    valid interpolation behavior while tightening gap-limit validation.
+    Expect x=2, y=4 and is_imputed=True at frame 11; preserve anchors.
+    Catch rejecting scientific integer scalars or changing valid
+    interpolation behavior while tightening gap-limit validation.
     """
     frames = pl.DataFrame({
         "game_id": [1, 1, 1],
@@ -429,6 +430,173 @@ def test_gap_context_uses_ordered_partition_boundaries() -> None:
     ]
     assert result[_NEXT_FRAME_COLUMN].to_list() == [3, 1, 3, 2, 2]
     assert result["framenum"].to_list() == [3, 1, 2, 1, 2]
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("bad_on_left", [False, True])
+def test_nonfinite_endpoint_does_not_bound_a_missing_ball(
+    axis: str,
+    bad: float,
+    bad_on_left: bool,
+) -> None:
+    """Leave a gap unfilled when an endpoint has invalid x or y.
+
+    Input has observed endpoints at frames 1 and 3, one with NaN or
+    infinity in the chosen axis, and a missing frame-2 ball. Expect no
+    imputation, unchanged source coordinates including invalid values,
+    and false imputation markers. Catch treating any non-null coordinate
+    as a valid anchor or producing NaN marked as successfully imputed.
+    """
+    balls = [
+        {"visibility": "v", "x": 0.0, "y": 1.0, "z": 0.0},
+        None,
+        {"visibility": "v", "x": 6.0, "y": 4.0, "z": 0.0},
+    ]
+    balls[0 if bad_on_left else 2][axis] = bad
+    source = pl.DataFrame({
+        "game_id": [1] * 3,
+        "framenum": [1, 2, 3],
+        "dev_match_team_player_possession_id": ["P"] * 3,
+        "balls_smooth": balls,
+    }, schema_overrides={"balls_smooth": BALL_DTYPE})
+
+    result = interpolate_ball_coordinates(source.lazy()).collect()
+
+    for coordinate in ("x", "y"):
+        assert_series_equal(
+            result["balls_smooth"].struct.field(coordinate),
+            source["balls_smooth"].struct.field(coordinate),
+        )
+    assert result["balls_smooth"].struct.field("is_imputed").to_list() == [
+        False, False, False,
+    ]
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("max_gap", [1, 2])
+def test_valid_outer_anchors_skip_invalid_observations_within_gap_limit(
+    axis: str,
+    bad: float,
+    max_gap: int,
+) -> None:
+    """Skip invalid anchors without replacing their source observations.
+
+    Input has valid balls at frames 1 and 4, an invalid coordinate at
+    frame 2, and a missing frame 3. Expect bounds 1/4 and a frame-3
+    estimate (4, 2) only when max_gap=2; a limit of 1 leaves it null.
+    The bad frame retains its original value and a false marker. Catch
+    mismatched x/y anchors, bypassed limits, or silently repairing data
+    that needs separate anomaly investigation.
+    """
+    bad_ball = {"visibility": "v", "x": 50.0, "y": 50.0, "z": 0.0}
+    bad_ball[axis] = bad
+    source = pl.DataFrame({
+        "game_id": [1] * 4,
+        "framenum": [1, 2, 3, 4],
+        "dev_match_team_player_possession_id": ["P"] * 4,
+        "balls_smooth": [
+            {"visibility": "v", "x": 0.0, "y": 0.0, "z": 0.0},
+            bad_ball, None,
+            {"visibility": "v", "x": 6.0, "y": 3.0, "z": 0.0},
+        ],
+    }, schema_overrides={"balls_smooth": BALL_DTYPE})
+
+    result = interpolate_ball_coordinates(
+        source.lazy(), max_gap=max_gap
+    ).collect()
+
+    target = result["balls_smooth"][2]
+    assert (target["x"], target["y"]) == (
+        (4.0, 2.0) if max_gap == 2 else (None, None)
+    )
+    assert target["is_imputed"] is (max_gap == 2)
+    for coordinate in ("x", "y"):
+        assert_series_equal(
+            result["balls_smooth"].struct.field(coordinate).slice(1, 1),
+            source["balls_smooth"].struct.field(coordinate).slice(1, 1),
+        )
+    assert result["balls_smooth"][1]["is_imputed"] is False
+
+
+@pytest.mark.parametrize(
+    "bad_frame", [None, float("nan"), float("inf"), -float("inf")]
+)
+@pytest.mark.parametrize("has_coordinates", [False, True])
+def test_invalid_frames_neither_anchor_nor_receive_imputation(
+    bad_frame: float | None,
+    has_coordinates: bool,
+) -> None:
+    """Keep invalid frame keys out of interpolation bounds and targets.
+
+    Input has finite anchors at 1 and 3, a missing frame-2 ball, and a
+    null/non-finite frame with coordinates (100, 100) or missing values.
+    Expect frame 2 to receive (3, 1.5), while the invalid frame's values
+    remain unchanged and not imputed. Preserve input order and four
+    rows. Catch frame/coordinate bounds drawn from different records.
+    """
+    invalid_ball = (
+        {"visibility": "v", "x": 100.0, "y": 100.0, "z": 0.0}
+        if has_coordinates else None
+    )
+    source = pl.DataFrame({
+        "game_id": [1] * 4,
+        "framenum": pl.Series([1.0, 2.0, 3.0, bad_frame], dtype=pl.Float64),
+        "dev_match_team_player_possession_id": ["P"] * 4,
+        "balls_smooth": [
+            {"visibility": "v", "x": 0.0, "y": 0.0, "z": 0.0},
+            None,
+            {"visibility": "v", "x": 6.0, "y": 3.0, "z": 0.0},
+            invalid_ball,
+        ],
+    }, schema_overrides={"balls_smooth": BALL_DTYPE})
+
+    result = interpolate_ball_coordinates(source.lazy()).collect()
+
+    assert result.height == 4
+    assert_series_equal(result["framenum"], source["framenum"])
+    assert result["balls_smooth"][1]["x"] == 3.0
+    assert result["balls_smooth"][1]["y"] == 1.5
+    for coordinate in ("x", "y"):
+        assert_series_equal(
+            result["balls_smooth"].struct.field(coordinate).slice(3, 1),
+            source["balls_smooth"].struct.field(coordinate).slice(3, 1),
+        )
+    assert result["balls_smooth"][3]["is_imputed"] is False
+
+
+@pytest.mark.parametrize("dtype", [pl.Int64, pl.Float32, pl.Decimal(10, 2)])
+def test_gap_context_retains_numeric_dtype_support(dtype: pl.DataType) -> None:
+    """Accept finite integer, float, and Decimal frames and coordinates.
+
+    Input has observations at frames 1 and 3 around a missing ball at
+    frame 2. Expect bounds 1/3, x bounds 0/6, and y bounds 0/3 while
+    source-coordinate dtype remains unchanged. Catch a finite-value
+    check unsupported by a previously accepted numeric dtype.
+    """
+    source = pl.DataFrame({
+        "game_id": [1] * 3,
+        "framenum": pl.Series([1, 2, 3], dtype=dtype),
+        "possession_id": ["P"] * 3,
+        "x": pl.Series([0, None, 6], dtype=dtype),
+        "y": pl.Series([0, None, 3], dtype=dtype),
+    }).lazy().with_columns(pl.struct("x", "y").alias("balls_smooth"))
+
+    result = (
+        source.pipe(_add_source_coordinates, overwrite=False)
+        .pipe(_add_ball_gap_context,
+              partition_columns=("game_id", "possession_id"))
+        .collect()
+    )
+
+    assert result.select(
+        _PREVIOUS_FRAME_COLUMN, _NEXT_FRAME_COLUMN,
+        _PREVIOUS_X_COLUMN, _NEXT_X_COLUMN,
+        _PREVIOUS_Y_COLUMN, _NEXT_Y_COLUMN,
+    ).row(1) == (1, 3, 0, 6, 0, 3)
+    assert result.schema[_SOURCE_X_COLUMN] == dtype
+    assert result.schema[_SOURCE_Y_COLUMN] == dtype
 
 
 def test_eligibility_marks_only_short_complete_bounded_gaps() -> None:

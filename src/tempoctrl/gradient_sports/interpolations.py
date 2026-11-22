@@ -131,7 +131,11 @@ def _add_ball_gap_context(
     *,
     partition_columns: tuple[str, ...],
 ) -> pl.LazyFrame:
-    """Add numerical frame and coordinate bounds for each ball gap."""
+    """Find gap bounds using finite frames and coordinate pairs only.
+
+    Leave invalid source values intact, but never use them as anchors.
+    Existing game/possession partitions and duplicate-frame rules apply.
+    """
     frame_partition = (*partition_columns, FRAME_COLUMN)
     order_columns = (FRAME_COLUMN, _ROW_ORDER_COLUMN)
     source_x = pl.col(_SOURCE_X_COLUMN)
@@ -148,8 +152,9 @@ def _add_ball_gap_context(
     )
     ball_observed = (
         pl.col(_IS_FIRST_FRAME_COLUMN)
-        & source_x.is_not_null()
-        & source_y.is_not_null()
+        & pl.col(FRAME_COLUMN).cast(pl.Float64).is_finite().fill_null(False)
+        & source_x.cast(pl.Float64).is_finite().fill_null(False)
+        & source_y.cast(pl.Float64).is_finite().fill_null(False)
     )
 
     return with_first_frame.with_columns(
@@ -306,6 +311,9 @@ def interpolate_ball_coordinates(
     values are rejected. Existing results require ``overwrite=True``
     to recalculate.
     The ball struct receives an ``is_imputed`` Boolean field.
+    Anchors require finite frame numbers and finite x/y values. Invalid
+    source coordinates are retained, excluded from anchor selection, and
+    not replaced by this missing-value interpolation step.
     """
     partition_columns = (GAME_COLUMN, possession_col)
 
