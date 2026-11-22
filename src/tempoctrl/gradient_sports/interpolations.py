@@ -1,5 +1,7 @@
 """Interpolate values in Gradient Sports tracking data."""
 
+from numbers import Integral
+
 import polars as pl
 
 BALL_COLUMN = "balls_smooth"
@@ -45,6 +47,8 @@ def _validate_interpolation_input(
     overwrite: bool = False,
 ) -> pl.LazyFrame:
     """Validate shared interpolation columns and configuration."""
+    if isinstance(max_gap, bool) or not isinstance(max_gap, Integral):
+        raise TypeError("max_gap must be an integer, not a Boolean or float.")
     if max_gap < 1:
         raise ValueError("max_gap must be at least 1.")
 
@@ -298,7 +302,9 @@ def interpolate_ball_coordinates(
     possession. Only the first row at a duplicate frame participates.
     Rows where both x and y are null require observed coordinates on
     both sides whose frame difference contains at most ``max_gap``
-    frames. Existing results require ``overwrite=True`` to recalculate.
+    frames. ``max_gap`` must be a positive integer; Boolean and floating
+    values are rejected. Existing results require ``overwrite=True``
+    to recalculate.
     The ball struct receives an ``is_imputed`` Boolean field.
     """
     partition_columns = (GAME_COLUMN, possession_col)

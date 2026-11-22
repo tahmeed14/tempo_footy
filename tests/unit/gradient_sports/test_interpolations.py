@@ -1,5 +1,6 @@
 """Test tracking-data interpolation helpers."""
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -306,6 +307,73 @@ def test_rejects_nonpositive_max_gap(max_gap: int) -> None:
 
     with pytest.raises(ValueError, match="max_gap must be at least 1"):
         interpolate_ball_coordinates(frames, max_gap=max_gap)
+
+
+@pytest.mark.parametrize(
+    "max_gap",
+    [True, False, 1.0, 1.5, float("nan"), float("inf"), -float("inf"),
+     "5", None],
+)
+def test_rejects_noninteger_gap_limits_before_interpolation(
+    max_gap: object,
+) -> None:
+    """Reject invalid gap types before they can bypass the frame limit.
+
+    Input has one missing coordinate pair between frames 1 and 100 in
+    a single possession. Boolean, float, non-finite, String, and None
+    limits must raise TypeError before execution. Catch NaN or infinity
+    enabling interpolation across a long gap, accidental Boolean limits,
+    and implicit rounding of fractional frame limits.
+    """
+    frames = pl.DataFrame({
+        "game_id": [1, 1, 1],
+        "framenum": [1, 2, 100],
+        "dev_match_team_player_possession_id": ["P"] * 3,
+        "balls_smooth": [
+            {"visibility": "v", "x": 0.0, "y": 0.0, "z": 0.0},
+            None,
+            {"visibility": "v", "x": 99.0, "y": 99.0, "z": 0.0},
+        ],
+    }, schema_overrides={"balls_smooth": BALL_DTYPE}).lazy()
+
+    with pytest.raises(TypeError, match="max_gap must be an integer"):
+        interpolate_ball_coordinates(frames, max_gap=max_gap)
+
+
+@pytest.mark.parametrize("max_gap", [1, 5, np.int64(1)])
+def test_positive_integer_gap_limits_preserve_short_gap_results(
+    max_gap: int,
+) -> None:
+    """Accept Python and NumPy integer frame limits without changing data.
+
+    Input is one missing ball between frames 10 and 12 in possession P.
+    Expect x=2, y=4 and is_imputed=True at frame 11; keep anchors intact.
+    Catch rejecting scientific integer scalars or changing
+    valid interpolation behavior while tightening gap-limit validation.
+    """
+    frames = pl.DataFrame({
+        "game_id": [1, 1, 1],
+        "framenum": [10, 11, 12],
+        "dev_match_team_player_possession_id": ["P"] * 3,
+        "balls_smooth": [
+            {"visibility": "v", "x": 0.0, "y": 2.0, "z": 0.0},
+            None,
+            {"visibility": "v", "x": 4.0, "y": 6.0, "z": 0.0},
+        ],
+    }, schema_overrides={"balls_smooth": BALL_DTYPE}).lazy()
+
+    result = interpolate_ball_coordinates(frames, max_gap=max_gap).collect()
+
+    assert result["framenum"].to_list() == [10, 11, 12]
+    assert result["balls_smooth"].struct.field("x").to_list() == [
+        0.0, 2.0, 4.0,
+    ]
+    assert result["balls_smooth"].struct.field("y").to_list() == [
+        2.0, 4.0, 6.0,
+    ]
+    assert result["balls_smooth"].struct.field("is_imputed").to_list() == [
+        False, True, False,
+    ]
 
 
 def test_gap_context_uses_ordered_partition_boundaries() -> None:
