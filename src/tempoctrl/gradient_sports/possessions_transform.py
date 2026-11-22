@@ -530,15 +530,20 @@ def _flip_if_attacking_left(struct_name: str, struct_column: str) -> pl.Expr:
 
 
 def normalize_ball_coordinates(df_in: pl.LazyFrame) -> pl.LazyFrame:
-    """Normalize ball coordinates to a common attacking direction."""
+    """Normalize x/y while preserving every other ball struct field.
+
+    Preserve field order, metadata, and existing null-field behavior.
+    In particular, retain interpolation markers so normalization cannot
+    bypass the interpolation helper's protection against accidental use
+    of previously imputed coordinates as observations.
+    """
+    ball_fields = df_in.collect_schema()["balls_smooth"].fields
     return df_in.with_columns(
         pl.struct(
-            [
-                pl.col("balls_smooth").struct.field("visibility"),
-                _flip_if_attacking_left("balls_smooth", "x"),
-                _flip_if_attacking_left("balls_smooth", "y"),
-                pl.col("balls_smooth").struct.field("z"),
-            ]
+            _flip_if_attacking_left("balls_smooth", field.name)
+            if field.name in ("x", "y")
+            else pl.col("balls_smooth").struct.field(field.name)
+            for field in ball_fields
         ).alias("balls_smooth")
     )
 
