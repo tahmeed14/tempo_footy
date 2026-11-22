@@ -661,3 +661,124 @@ def test_team_boundary_stops_delivery_in_the_transform_pipeline() -> None:
     assert {"attacking_team_direction", "ball_speed", "balls_smooth"} <= (
         set(result.columns)
     )
+
+
+@pytest.mark.parametrize(
+    ("completed", "interior_annotated", "expect_endpoint"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+)
+def test_sparse_initial_touch_end_marker_keeps_pass_with_receiver(
+    completed: bool,
+    interior_annotated: bool,
+    expect_endpoint: bool,
+) -> None:
+    """Use interval timing to ignore a repeated touch for inference.
+
+    Nine integrated frames contain a continuous initial-touch interval
+    and a sparse interval whose end overlaps a completed pass. Expect
+    nine original rows with unchanged source IDs and game metadata.
+    A completed pass next to an isolated end marker gets one synthetic
+    endpoint at the same-team reception. With an unsuccessful pass or
+    an interior label, the end frame retains its original owner. This
+    exercises filling, propagation, and endpoint creation, and catches
+    either a stale boundary or a blanket mask of interval ends.
+    """
+    continuous = {"start_frame": 1, "end_frame": 3}
+    sparse = {"start_frame": 10, "end_frame": 13}
+    frames = _tracking_frames({
+        "game_id": [1] * 9,
+        "framenum": [1, 2, 3, 10, 11, 12, 13, 14, 15],
+        "game_event_id": [
+            6, 6, 6, 7, 7 if interior_annotated else None, 8, 7, None, 9,
+        ],
+        "game_event": [
+            continuous, continuous, continuous, sparse,
+            sparse if interior_annotated else None, None, sparse, None,
+            None,
+        ],
+        "possession_event_id": [None] * 5 + [80, None, None, None],
+        "possession_event_type": [
+            "IT", "IT", "IT", "IT", "IT" if interior_annotated else None,
+            "PA", "IT", None, "IT",
+        ],
+        "match_team_possession_id": [
+            "team_1", "team_1", "team_1", "team_2",
+            "team_2" if interior_annotated else None, "team_1", "team_2",
+            None, "team_1",
+        ],
+        "match_team_player_possession_id": [
+            "earlier", "earlier", "earlier", "other",
+            "other" if interior_annotated else None, "passer", "other",
+            None, "receiver",
+        ],
+        "successful_pass_or_cross": [None] * 5 + [
+            completed, None, None, None,
+        ],
+    })
+
+    result = transform_possessions(frames, frame_rate=25.0).collect()
+    originals = result.filter(~pl.col("is_synthetic_pass_end"))
+    synthetic = result.filter("is_synthetic_pass_end")
+    source_columns = [
+        "framenum", "game_event_id", "game_event", "possession_event_id",
+        "possession_event_type", "match_team_possession_id",
+        "match_team_player_possession_id",
+    ]
+    assert_frame_equal(
+        originals.select(source_columns),
+        frames.select(source_columns).collect(),
+    )
+    assert originals.select(
+        "dev_match_team_possession_id", "dev_match_team_player_possession_id",
+    ).rows() == [
+        ("team_1", "earlier"),
+        ("team_1", "earlier"),
+        ("team_1", "earlier"),
+        ("team_2", "other"),
+        ("team_2", "other") if interior_annotated else (None, None),
+        ("team_1", "passer"),
+        ("team_1", "passer") if expect_endpoint else ("team_2", "other"),
+        ("team_1", "passer") if expect_endpoint else (None, None),
+        ("team_1", "receiver"),
+    ]
+    assert synthetic.select(
+        "framenum", "dev_match_team_player_possession_id",
+    ).rows() == ([(15, "passer")] if expect_endpoint else [])
+
+
+@pytest.mark.parametrize(
+    ("passer_team", "receiver_team", "endpoint_count"),
+    [
+        ("team_1", "team_2", 0),
+        ("team_1", "team_1", 1),
+        (None, "team_1", 1),
+        ("team_1", None, 1),
+    ],
+)
+def test_immediate_pass_endpoint_respects_known_team_change(
+    passer_team: str | None,
+    receiver_team: str | None,
+    endpoint_count: int,
+) -> None:
+    """Block a cross-team endpoint while retaining both source frames.
+
+    The input has a successful passer followed immediately by a new
+    player. Expect the two original rows and one synthetic row when the
+    teams agree or a team ID is missing. Expect no synthetic row across
+    a known change, even though propagation sees no gap to stop. This
+    catches an endpoint rule that checks only player possession.
+    """
+    frames = _tracking_frames({
+        "game_id": [1, 1],
+        "framenum": [1, 2],
+        "match_team_possession_id": [passer_team, receiver_team],
+        "match_team_player_possession_id": ["passer", "next_player"],
+        "successful_pass_or_cross": [True, None],
+    })
+
+    result = transform_possessions(frames, frame_rate=25.0).collect()
+
+    assert result.filter("is_synthetic_pass_end").height == endpoint_count
+    assert result.filter(~pl.col("is_synthetic_pass_end")).select(
+        "framenum", "dev_match_team_player_possession_id",
+    ).rows() == [(1, "passer"), (2, "next_player")]

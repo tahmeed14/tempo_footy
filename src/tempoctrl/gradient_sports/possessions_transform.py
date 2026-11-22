@@ -74,6 +74,84 @@ def validate_possession_columns(df_in: pl.LazyFrame) -> pl.LazyFrame:
     return df_in
 
 
+def _overlapping_initial_touch_end_frames(
+    df_in: pl.LazyFrame,
+) -> pl.LazyFrame | None:
+    """Find repeated touch markers immediately after another team's pass.
+
+    Require both annotated boundaries of a game event whose key is
+    absent from the intervening frames, and a completed delivery by a
+    different team possession on the frame before the end. Inputs
+    without frame-boundary metadata retain their possession evidence.
+    """
+    schema = df_in.collect_schema()
+    game_event = schema.get("game_event")
+    if not isinstance(game_event, pl.Struct):
+        return None
+    if not {"start_frame", "end_frame"} <= game_event.to_schema().keys():
+        return None
+    if not {
+        "game_event_id", "possession_event_id", "possession_event_type",
+    } <= schema.keys():
+        return None
+
+    frame = pl.col("framenum")
+    start = pl.col("game_event").struct.field("start_frame")
+    end = pl.col("game_event").struct.field("end_frame")
+    initial_touch = (
+        pl.col("possession_event_id").is_null()
+        & (pl.col("possession_event_type") == "IT")
+        & (end - start > 1)
+    )
+    team = pl.col(POSSESSION_COLUMNS[0])
+    player = pl.col(POSSESSION_COLUMNS[1])
+    deliveries = (
+        df_in.filter(team.is_not_null() | player.is_not_null())
+        .group_by(SORT_COLUMNS)
+        .agg(
+            team.drop_nulls().unique().alias("__delivery_teams"),
+            player.drop_nulls().n_unique().alias("__delivery_player_count"),
+            (
+                pl.col("successful_pass_or_cross")
+                & team.is_not_null()
+                & player.is_not_null()
+            ).any().alias("__completed_delivery"),
+        )
+        .filter(
+            pl.col("__completed_delivery")
+            & (pl.col("__delivery_teams").list.len() == 1)
+            & (pl.col("__delivery_player_count") == 1)
+        )
+        .select(
+            "game_id",
+            (frame + 1).alias("framenum"),
+            pl.col("__delivery_teams").list.first().alias("__delivery_team"),
+        )
+    )
+    end_frames = (
+        df_in.filter(pl.col("game_event_id").is_not_null())
+        .group_by("game_id", "game_event_id")
+        .agg(
+            frame.n_unique().alias("__frame_count"),
+            frame.filter(initial_touch & (frame == start))
+            .first().alias("__start_frame"),
+            frame.filter(initial_touch & (frame == end))
+            .first().alias("framenum"),
+            team.filter(initial_touch & (frame == end))
+            .first().alias("__touch_team"),
+        )
+        .filter(
+            (pl.col("__frame_count") == 2)
+            & (pl.col("__start_frame") < frame)
+        )
+    )
+    return (
+        end_frames.join(deliveries, on=SORT_COLUMNS, how="inner")
+        .filter(pl.col("__touch_team") != pl.col("__delivery_team"))
+        .select("game_id", "game_event_id", "framenum")
+    )
+
+
 def _bounded_possession_id(
     poss_col: str,
     *,
@@ -277,8 +355,9 @@ def create_synthetic_final_pass_frame(
     The synthetic row carries the passer's derived possession IDs and
     the receiver frame's tracking state. All other source fields are
     null. Exactly one row is created per delivery boundary, even when a
-    frame has duplicate source rows. Flagged conflict frames reset the
-    delivery history and cannot receive a synthetic endpoint.
+    frame has duplicate source rows. Skip boundaries between different
+    known team possessions. Flagged conflict frames reset the delivery
+    history and cannot receive a synthetic endpoint.
     """
     schema = df_in.collect_schema()
     development_team = "dev_match_team_possession_id"
@@ -374,6 +453,7 @@ def create_synthetic_final_pass_frame(
         & pl.col(previous_player).is_not_null()
         & (pl.col(receiver_player) != pl.col(previous_player))
         & (pl.col(previous_success) == pl.col(previous_player))
+        & (pl.col(frame_team) == pl.col(previous_team)).fill_null(True)
     )
 
     synthetic_values = {
@@ -496,6 +576,42 @@ def label_pitch_thirds(df_in: pl.LazyFrame) -> pl.LazyFrame:
     return df_in.with_columns(pitch_third)
 
 
+def _infer_possession_ids(df_in: pl.LazyFrame) -> pl.LazyFrame:
+    """Infer possessions using touch evidence and preserve source IDs."""
+    end_frames = _overlapping_initial_touch_end_frames(df_in)
+    if end_frames is not None:
+        marker = "__sparse_initial_touch_end"
+        source_ids = "__source_possession_ids"
+        df_in = df_in.join(
+            end_frames.with_columns(pl.lit(True).alias(marker)),
+            on=("game_id", "game_event_id", "framenum"),
+            how="left",
+            maintain_order="left",
+            validate="m:1",
+        )
+        omit_touch = (
+            pl.col(marker).fill_null(False)
+            & pl.col("possession_event_id").is_null()
+            & (pl.col("possession_event_type") == "IT").fill_null(False)
+        )
+        df_in = df_in.with_columns(
+            pl.struct(POSSESSION_COLUMNS).alias(source_ids),
+            pl.when(~omit_touch).then(pl.col(POSSESSION_COLUMNS))
+            .name.keep(),
+        ).drop(marker)
+
+    inferred = (
+        df_in.pipe(fill_bounded_possessions_id, POSSESSION_COLUMNS)
+        .pipe(propagate_successful_delivery_possession)
+        .pipe(create_synthetic_final_pass_frame)
+    )
+    if end_frames is not None:
+        inferred = inferred.with_columns(
+            pl.col(source_ids).struct.field(*POSSESSION_COLUMNS)
+        ).drop(source_ids)
+    return inferred
+
+
 def transform_possessions(
     df_in: pl.LazyFrame,
     *,
@@ -504,9 +620,7 @@ def transform_possessions(
     """Fill bounded gaps and extend successful player deliveries."""
     return (
         df_in.pipe(validate_possession_columns)
-        .pipe(fill_bounded_possessions_id, POSSESSION_COLUMNS)
-        .pipe(propagate_successful_delivery_possession)
-        .pipe(create_synthetic_final_pass_frame)
+        .pipe(_infer_possession_ids)
         .pipe(append_attacking_direction)
         .pipe(normalize_ball_coordinates)
         .pipe(interpolate_ball_coordinates)
