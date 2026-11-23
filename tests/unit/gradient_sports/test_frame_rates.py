@@ -270,6 +270,39 @@ def test_pipeline_rejects_repeated_matches_before_loading_possessions(
     assert not output_dir.exists()
 
 
+@pytest.mark.parametrize("tolerance", [None, 0.01, 0.05, 0.10])
+def test_pipeline_forwards_ball_reconciliation_tolerance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tolerance: float | None,
+) -> None:
+    """Forward sensitivity settings from the pipeline to its loader.
+
+    One empty match file and local 25 FPS metadata exercise the real
+    resolver; the mocked loader returns one output path. Expect the
+    selected tolerance and match FPS unchanged in its arguments, catching
+    a pipeline that silently substitutes the five cm primary setting.
+    """
+    input_path = tmp_path / "101.parquet"
+    input_path.touch()
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    pl.DataFrame({"fps": [25.0]}).write_json(metadata_dir / "101.json")
+    loader = Mock(return_value=(tmp_path / "frames.parquet",))
+    monkeypatch.setattr(pipeline_possessions, "possessions_load", loader)
+
+    pipeline_possessions.run_pipeline(
+        input_path, metadata_dir=metadata_dir,
+        output_dir=tmp_path / "output",
+        ball_reconciliation_tolerance_m=tolerance,
+    )
+
+    assert loader.call_args.kwargs["ball_reconciliation_tolerance_m"] == (
+        tolerance
+    )
+    assert loader.call_args.kwargs["frame_rate"] == {101: 25.0}
+
+
 @pytest.mark.parametrize(
     "frame_rate",
     [True, False, {101: True}, {101: False}, {101: 25.0, 102: True}],

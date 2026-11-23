@@ -8,6 +8,10 @@ from tempfile import TemporaryDirectory
 
 import polars as pl
 
+from tempoctrl.gradient_sports.ball_coordinates import (
+    BALL_RECONCILIATION_COLUMNS,
+    DEFAULT_BALL_RECONCILIATION_TOLERANCE_M,
+)
 from tempoctrl.gradient_sports.frame_rates import FrameRateSpec
 from tempoctrl.gradient_sports.ingest import scan_processed_files
 from tempoctrl.gradient_sports.possessions_transform import (
@@ -33,9 +37,11 @@ FRAME_LEVEL_ORDER = (
     "attacking_team_direction",
     "game_event_type",
     "framenum",
+    "period",
     "formattedgameclock",
     "is_synthetic_pass_end",
     POSSESSION_CONFLICT_COLUMN,
+    *BALL_RECONCILIATION_COLUMNS,
     "pitch_third",
     "balls_smooth",
     "delta_x",
@@ -185,11 +191,18 @@ def possessions_load(
     *,
     output_dir: str | Path,
     frame_rate: FrameRateSpec,
+    ball_reconciliation_tolerance_m: float | None = (
+        DEFAULT_BALL_RECONCILIATION_TOLERANCE_M
+    ),
 ) -> tuple[Path, ...]:
     """Load and write possession datasets, returning output paths."""
     frame_df = (
         scan_processed_files(df_path=df_path)
-        .pipe(transform_possessions, frame_rate=frame_rate)
+        .pipe(
+            transform_possessions, 
+            frame_rate=frame_rate,
+            ball_reconciliation_tolerance_m=ball_reconciliation_tolerance_m,
+        )
         .select(FRAME_LEVEL_ORDER)
     )
 

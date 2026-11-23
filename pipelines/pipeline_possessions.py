@@ -5,6 +5,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from time import perf_counter
 
+from tempoctrl.gradient_sports.ball_coordinates import (
+    DEFAULT_BALL_RECONCILIATION_TOLERANCE_M,
+)
 from tempoctrl.gradient_sports.frame_rates import (
     GRADIENT_SPORTS_DEFAULT_FPS,
     FrameRateSpec,
@@ -36,8 +39,16 @@ def run_pipeline(
     output_dir: str | Path = OUTPUT_DIRECTORY,
     output_name: str = "possessions.parquet",
     default_frame_rate: float = GRADIENT_SPORTS_DEFAULT_FPS,
+    ball_reconciliation_tolerance_m: float | None = (
+        DEFAULT_BALL_RECONCILIATION_TOLERANCE_M
+    ),
 ) -> tuple[Path, ...]:
-    """Run possession processing with match-specific FPS metadata."""
+    """Run possession processing with match FPS and a ball tolerance.
+
+    The primary reconciliation tolerance is 0.05 m. Pass None to disable
+    it, or another distance in metres for a sensitivity run. Use separate
+    output directories or names to preserve each research run.
+    """
     resolutions = resolve_gradient_sports_frame_rates(
         df_path,
         metadata_dir,
@@ -62,6 +73,7 @@ def run_pipeline(
         output_name=output_name,
         output_dir=output_dir,
         frame_rate=frame_rates,
+        ball_reconciliation_tolerance_m=ball_reconciliation_tolerance_m,
     )
     for output_path in output_paths:
         logger.info("Possession pipeline output: %s", output_path)

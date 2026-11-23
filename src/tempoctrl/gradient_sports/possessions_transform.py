@@ -5,6 +5,11 @@ from pathlib import Path
 
 import polars as pl
 
+from tempoctrl.gradient_sports.ball_coordinates import (
+    BALL_RECONCILIATION_COLUMNS,
+    DEFAULT_BALL_RECONCILIATION_TOLERANCE_M,
+    reconcile_ball_coordinates,
+)
 from tempoctrl.gradient_sports.ball_metrics import add_ball_metrics
 from tempoctrl.gradient_sports.frame_rates import FrameRateSpec
 from tempoctrl.gradient_sports.ingest import scan_processed_files
@@ -25,6 +30,7 @@ TRACKING_COLUMNS = (
 
 REQUIRED_COLUMNS = (
     "game_id",
+    "period",
     "framenum",
     *POSSESSION_COLUMNS,
     *TRACKING_COLUMNS,
@@ -413,6 +419,11 @@ def create_synthetic_final_pass_frame(
                 pl.col(column).drop_nulls().first().alias(column)
                 for column in TRACKING_COLUMNS
             ),
+            *(
+                pl.col(column).first()
+                for column in ("period", *BALL_RECONCILIATION_COLUMNS)
+                if column in schema
+            ),
         )
     )
     partition_columns = ("game_id",)
@@ -462,6 +473,11 @@ def create_synthetic_final_pass_frame(
         development_team: pl.col(previous_team),
         development_player: pl.col(previous_player),
         **{column: pl.col(column) for column in TRACKING_COLUMNS},
+        **{
+            column: pl.col(column)
+            for column in ("period", *BALL_RECONCILIATION_COLUMNS)
+            if column in schema
+        },
     }
     if has_conflict_flags:
         synthetic_values[POSSESSION_CONFLICT_COLUMN] = pl.lit(False)
@@ -621,10 +637,25 @@ def transform_possessions(
     df_in: pl.LazyFrame,
     *,
     frame_rate: FrameRateSpec,
+    ball_reconciliation_tolerance_m: float | None = (
+        DEFAULT_BALL_RECONCILIATION_TOLERANCE_M
+    ),
 ) -> pl.LazyFrame:
-    """Fill bounded gaps and extend successful player deliveries."""
+    """Reconcile source ball estimates, add attacking direction, 
+    normalize ball coordinates in terms of attack, interpolate 
+    coordinates, label the pitch thirds, and then build possession 
+    metrics.
+
+    Use a 5 cm primary planar reconciliation tolerance. Set
+    ball_reconciliation_tolerance_m to None to disable it for
+    sensitivity analysis. Reconcile before inference creates synthetic 
+    endpoints."""
     return (
         df_in.pipe(validate_possession_columns)
+        .pipe(
+            reconcile_ball_coordinates,
+            tolerance_m=ball_reconciliation_tolerance_m,
+        )
         .pipe(_infer_possession_ids)
         .pipe(append_attacking_direction)
         .pipe(normalize_ball_coordinates)

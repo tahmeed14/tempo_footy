@@ -216,6 +216,38 @@ Integrated match files likewise use temporary writes and schema validation
 before atomic replacement, preserving prior outputs after handled write or
 replacement failures.
 
+Possession processing first reconciles close ball estimates at the same
+`(game_id, period, framenum)`. The primary planar tolerance is **0.05 m**:
+all estimates must be finite, agree on height and other ball metadata, and
+have known matching visibility. If the maximum pairwise x/y separation is
+within the tolerance, each distinct pair receives equal weight in the mean.
+Event rows remain separate. The integrated source files are preserved.
+This is a research preprocessing choice, not a validated accuracy threshold.
+
+Frame-level analysis output retains `period`, `ball_coordinates_reconciled`,
+`ball_coordinate_spread_m`, and `ball_reconciliation_tolerance_m`. The spread
+is recorded for compatible conflicting frames, including those exceeding
+the tolerance; it is null for agreeing, incomplete, or incompatible frames.
+Count unique physical keys rather than event/synthetic rows when reporting
+reconciliation coverage.
+
+For sensitivity runs, pass `ball_reconciliation_tolerance_m=None` to
+`pipelines.pipeline_possessions.run_pipeline` to disable reconciliation,
+or supply another distance in metres. The same option is exposed by
+`possessions_load` and `transform_possessions`. Use separate output
+directories or names to retain each run. For example:
+
+```python
+from pipelines.pipeline_possessions import run_pipeline
+
+run_pipeline(
+    "data/integrated/gradient_sports",
+    metadata_dir="data/raw/gradient_sports/metadata",
+    output_dir="data/analysis/sensitivity/no_ball_reconciliation",
+    ball_reconciliation_tolerance_m=None,
+)
+```
+
 ### 2. Reproduce the model dataframe
 
 After the development pipeline finishes, create the final dataframe used to
