@@ -458,6 +458,7 @@ def plot_dev_movement(
     away_team_name: str = "Away",
     show_ball_trajectory: bool = False,
     ball_trajectory_color: str = "darkorange",
+    max_ball_frame_gap: int | None = None,
 ) -> tuple[plt.Figure, plt.Axes]:
     """Plot player movement from the first selected frame to the last.
 
@@ -465,6 +466,8 @@ def plot_dev_movement(
     range, using the same rules as :func:`animate_dev_frames`. Players are
     matched between endpoints by jersey number. The returned figure shows
     smaller start markers, normal-sized endpoint markers, and dashed arrows.
+    Set max_ball_frame_gap=1 to break the ball path at missing frames.
+    The default None connects all available ball positions.
     """
     if frame_ids is not None and (
         start_frame is not None or end_frame is not None
@@ -482,6 +485,8 @@ def plot_dev_movement(
         raise ValueError(
             "start_frame must be less than or equal to end_frame."
         )
+    if max_ball_frame_gap is not None and max_ball_frame_gap < 1:
+        raise ValueError("max_ball_frame_gap must be positive or None.")
 
     frames = _load_dev_frames(
         data_path,
@@ -546,7 +551,10 @@ def plot_dev_movement(
     )
     if show_ball_trajectory:
         ball_positions = _ball_positions(frames, show_estimated)
-        _plot_ball_segment(ax, ball_positions, ball_trajectory_color)
+        _plot_ball_segment(
+            ax, ball_positions, ball_trajectory_color,
+            max_frame_gap=max_ball_frame_gap,
+        )
 
     movement_handles = [
         Line2D(
@@ -1209,11 +1217,25 @@ def _plot_ball_trajectory(
 
 
 def _plot_ball_segment(
-    ax: plt.Axes, positions: list[tuple[int, tuple[float, float]]], color: str
+    ax: plt.Axes,
+    positions: list[tuple[int, tuple[float, float]]],
+    color: str,
+    *,
+    max_frame_gap: int | None = None,
 ) -> None:
+    """Plot ball positions with optional breaks at numerical-frame gaps."""
     if len(positions) < 2:
         return
-    coordinates = [position for _, position in positions]
+    coordinates = []
+    previous_frame = positions[0][0]
+    for frame, position in positions:
+        if (
+            max_frame_gap is not None
+            and frame - previous_frame > max_frame_gap
+        ):
+            coordinates.append((float("nan"), float("nan")))
+        coordinates.append(position)
+        previous_frame = frame
     ax.plot(
         [position[0] for position in coordinates],
         [position[1] for position in coordinates],
@@ -1222,6 +1244,11 @@ def _plot_ball_segment(
         linewidth=1.8,
         zorder=2,
     )
+    if (
+        max_frame_gap is not None
+        and positions[-1][0] - positions[-2][0] > max_frame_gap
+    ):
+        return
     ax.annotate(
         "",
         xy=coordinates[-1],
