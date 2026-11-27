@@ -45,7 +45,7 @@ def run_pipeline(
 ) -> tuple[Path, ...]:
     """Run possession processing with match FPS and a ball tolerance.
 
-    The primary reconciliation tolerance is 0.05 m. Pass None to disable
+    The primary reconciliation tolerance is 1.0 m. Pass None to disable
     it, or another distance in metres for a sensitivity run. Use separate
     output directories or names to preserve each research run.
     """

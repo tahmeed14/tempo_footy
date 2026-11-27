@@ -646,7 +646,7 @@ def transform_possessions(
     coordinates, label the pitch thirds, and then build possession 
     metrics.
 
-    Use a 5 cm primary planar reconciliation tolerance. Set
+    Use a 1.0 m primary planar reconciliation tolerance. Set
     ball_reconciliation_tolerance_m to None to disable it for
     sensitivity analysis. Reconcile before inference creates synthetic 
     endpoints."""

@@ -9,8 +9,117 @@ import pytest
 
 from tempoctrl.gradient_sports.ball_coordinates import (
     BALL_RECONCILIATION_COLUMNS,
+    coordinate_conflict_diagnostics,
     reconcile_ball_coordinates,
 )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "compatible"),
+    [
+        ("z", 1.0, True),
+        ("z", 2.0, False),
+        ("z", None, False),
+        ("visibility", None, False),
+        ("visibility", "VISIBLE", False),
+        ("x", None, False),
+        ("x", float("inf"), False),
+    ],
+)
+def test_conflict_diagnostics_keep_spread_for_incompatible_copies(
+    field: str,
+    value: float | str | None,
+    compatible: bool,
+) -> None:
+    """Measure a diagonal spread even when a copy cannot be reconciled.
+
+    Three copies have pairs (0, 0), (0.03, 0.04), (0.03, 0.04).
+    Change one field in the third copy. Expect one key, two finite
+    pairs, a 0.05 m diameter, and the explicit compatibility result.
+    Catch dropping incompatible keys, per-axis distance calculations,
+    row inflation, metadata acceptance, and input coordinate mutation.
+    """
+    source = _observations([0.0, 0.03, 0.03]).with_columns(
+        pl.col("balls_smooth").struct.with_fields(
+            pl.Series("y", [0.0, 0.04, 0.04])
+        )
+    )
+    records = source["balls_smooth"].to_list()
+    records[2][field] = value
+    source = source.with_columns(
+        pl.Series("balls_smooth", records, dtype=source.schema["balls_smooth"])
+    )
+    before = source.clone()
+    result = coordinate_conflict_diagnostics(source.lazy()).collect()
+
+    assert result.height == 1
+    assert result["finite_coordinate_versions"].to_list() == [2]
+    assert result["ball_coordinate_spread_m"].item() == pytest.approx(0.05)
+    assert result["reconciliation_eligible"].to_list() == [compatible]
+    assert result["metadata_compatible"].to_list() == [
+        compatible or field == "x"
+    ]
+    assert result["within_tolerance"].to_list() == [True]
+    assert result.schema["reconciliation_eligible"] == pl.Boolean
+    assert_frame_equal(source, before)
+
+
+def test_conflict_diagnostics_empty_or_agreeing_inputs() -> None:
+    """Keep a typed empty inventory when finite coordinates agree.
+
+    Input is either an empty typed source or two agreeing copies.
+    Expect zero diagnostic rows with Float64 spread and Boolean
+    compatibility, catching spurious conflict labels and schema loss.
+    """
+    agreeing = _observations([0.0, 0.0])
+    for source in (agreeing.head(0), agreeing):
+        result = coordinate_conflict_diagnostics(source.lazy()).collect()
+        assert result.is_empty()
+        assert result.schema["ball_coordinate_spread_m"] == pl.Float64
+        assert result.schema["reconciliation_eligible"] == pl.Boolean
+
+
+@pytest.mark.parametrize(
+    ("spread", "tolerance", "eligible"),
+    [
+        (0.04, 0.05, True),
+        (0.05, 0.05, True),
+        (0.05 + 5e-13, 0.05, True),
+        (0.06, 0.05, False),
+        (16.06, 0.05, False),
+        (0.06, 0.10, True),
+        (0.04, None, False),
+    ],
+)
+def test_conflict_diagnostics_separate_metadata_and_distance(
+    spread: float,
+    tolerance: float | None,
+    eligible: bool,
+) -> None:
+    """Distinguish metadata agreement from distance eligibility.
+
+    Two copies share height and visibility but differ in x by spread.
+    Expect metadata compatibility in every case and eligibility matching
+    the explicit threshold decision and production's applied flag.
+    Catch accepting a 16.06 m conflict at 0.05 m, roundoff disagreement,
+    ignoring the configured tolerance, and reconciling disabled cases.
+    """
+    source = _observations([0.0, spread])
+    diagnostics = coordinate_conflict_diagnostics(
+        source.lazy(), tolerance_m=tolerance
+    ).collect()
+    production = reconcile_ball_coordinates(
+        source.lazy(), tolerance_m=tolerance
+    ).collect()
+
+    assert diagnostics["metadata_compatible"].to_list() == [True]
+    assert diagnostics["all_xyz_finite"].to_list() == [True]
+    assert diagnostics["within_tolerance"].to_list() == [eligible]
+    assert diagnostics["reconciliation_eligible"].to_list() == [eligible]
+    assert diagnostics["ball_reconciliation_tolerance_m"].item() == tolerance
+    assert production["ball_coordinates_reconciled"].to_list() == [
+        eligible, eligible,
+    ]
 
 
 def _observations(xs: list[float | None]) -> pl.DataFrame:
@@ -63,7 +172,7 @@ def test_mean_weights_distinct_estimates_and_preserves_events(
     )
     assert result["ball_coordinates_reconciled"].to_list() == [True] * 3
     assert result["ball_coordinate_spread_m"].to_list() == [0.04] * 3
-    assert result["ball_reconciliation_tolerance_m"].to_list() == [0.05] * 3
+    assert result["ball_reconciliation_tolerance_m"].to_list() == [1.0] * 3
 
 
 def test_real_example_uses_inclusive_planar_five_cm_limit() -> None:
@@ -80,7 +189,9 @@ def test_real_example_uses_inclusive_planar_five_cm_limit() -> None:
             pl.Series("y", [-6.06, -6.09])
         )
     )
-    result = reconcile_ball_coordinates(source.lazy()).collect()
+    result = reconcile_ball_coordinates(
+        source.lazy(), tolerance_m=0.05
+    ).collect()
     assert result["balls_smooth"].struct.field("x").to_list() == (
         pytest.approx([44.25, 44.25])
     )
@@ -107,7 +218,9 @@ def test_diameter_compares_every_pair_in_two_dimensions(
                 pl.Series("y", xs)
             )
         )
-    result = reconcile_ball_coordinates(source.lazy()).collect()
+    result = reconcile_ball_coordinates(
+        source.lazy(), tolerance_m=0.05
+    ).collect()
     assert_frame_equal(result.select("balls_smooth"), source.select(
         "balls_smooth"
     ))
@@ -305,3 +418,30 @@ def test_missing_period_is_rejected_instead_of_merging_halves() -> None:
         reconcile_ball_coordinates(_observations([0.0, 0.04]).drop(
             "period"
         ).lazy())
+
+
+@pytest.mark.parametrize("spread,applied", [
+    (0.5, True), (1.0, True), (1.0 + 5e-13, True),
+    (1.0001, False), (16.06, False),
+])
+def test_default_reconciliation_uses_inclusive_one_metre_limit(
+    spread: float,
+    applied: bool,
+) -> None:
+    """Apply the selected one-metre default and reject wider conflicts.
+
+    Two event copies share finite metadata and differ only in x.
+    Expect their midpoint through one metre, original coordinates
+    above it, preserved rows, and a recorded 1.0 m tolerance. Catch
+    stale defaults and boundary rules that omit the floating-point
+    allowance.
+    """
+    source = _observations([0.0, spread])
+    result = reconcile_ball_coordinates(source.lazy()).collect()
+    assert result.height == 2
+    assert result["ball_reconciliation_tolerance_m"].to_list() == [1.0] * 2
+    assert result["ball_coordinates_reconciled"].to_list() == [applied] * 2
+    expected = [spread / 2] * 2 if applied else [0.0, spread]
+    assert result["balls_smooth"].struct.field("x").to_list() == (
+        pytest.approx(expected)
+    )

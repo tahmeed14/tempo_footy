@@ -270,7 +270,7 @@ def test_pipeline_rejects_repeated_matches_before_loading_possessions(
     assert not output_dir.exists()
 
 
-@pytest.mark.parametrize("tolerance", [None, 0.01, 0.05, 0.10])
+@pytest.mark.parametrize("tolerance", [None, 0.01, 0.05, 0.10, 1.0])
 def test_pipeline_forwards_ball_reconciliation_tolerance(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -281,7 +281,7 @@ def test_pipeline_forwards_ball_reconciliation_tolerance(
     One empty match file and local 25 FPS metadata exercise the real
     resolver; the mocked loader returns one output path. Expect the
     selected tolerance and match FPS unchanged in its arguments, catching
-    a pipeline that silently substitutes the five cm primary setting.
+    a pipeline that silently substitutes the one metre primary setting.
     """
     input_path = tmp_path / "101.parquet"
     input_path.touch()
@@ -376,3 +376,29 @@ def test_frame_rate_column_preserves_valid_numeric_rates(
     assert result["game_id"].to_list() == [101, 102]
     assert result["frame_rate"].to_list() == expected
     assert result.schema["frame_rate"] == pl.Float64
+
+
+def test_pipeline_defaults_to_one_metre_reconciliation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forward one metre when the pipeline receives no tolerance override.
+
+    One empty match file and 25 FPS metadata exercise resolution with
+    a mocked loader. Expect the literal 1.0 m tolerance and match FPS
+    in its arguments. Catch a pipeline signature retaining the former
+    default while explicit sensitivity overrides continue to work.
+    """
+    input_path = tmp_path / "101.parquet"
+    input_path.touch()
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    pl.DataFrame({"fps": [25.0]}).write_json(metadata_dir / "101.json")
+    loader = Mock(return_value=(tmp_path / "frames.parquet",))
+    monkeypatch.setattr(pipeline_possessions, "possessions_load", loader)
+    pipeline_possessions.run_pipeline(
+        input_path, metadata_dir=metadata_dir,
+        output_dir=tmp_path / "output",
+    )
+    assert loader.call_args.kwargs["ball_reconciliation_tolerance_m"] == 1.0
+    assert loader.call_args.kwargs["frame_rate"] == {101: 25.0}

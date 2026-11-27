@@ -5,7 +5,8 @@ from numbers import Real
 
 import polars as pl
 
-DEFAULT_BALL_RECONCILIATION_TOLERANCE_M = 0.05  # meters
+DEFAULT_BALL_RECONCILIATION_TOLERANCE_M = 1.0  # meters
+BALL_RECONCILIATION_ROUNDOFF_M = 1e-12
 BALL_RECONCILED_COLUMN = "ball_coordinates_reconciled"
 BALL_SPREAD_COLUMN = "ball_coordinate_spread_m"
 BALL_TOLERANCE_COLUMN = "ball_reconciliation_tolerance_m"
@@ -59,16 +60,11 @@ def _validate_reconciliation_input(df_in: pl.LazyFrame) -> pl.Schema:
     return fields
 
 
-def _compatible_frame_keys(
+def _frame_compatibility(
     df_in: pl.LazyFrame,
     ball_fields: pl.Schema,
 ) -> pl.LazyFrame:
-    """Find conflicting physical keys with finite, compatible estimates.
-
-    Require a valid frame key, known matching visibility, and agreement
-    on all ball fields other than x/y. Return one row per eligible key.
-    Distance screening happens later, after measuring the full spread.
-    """
+    """Summarize coordinate finiteness and ball metadata at valid keys."""
     ball = pl.col("balls_smooth")
     finite = pl.all_horizontal(*(
         ball.struct.field(axis).cast(pl.Float64).is_finite()
@@ -89,10 +85,21 @@ def _compatible_frame_keys(
         metadata.n_unique().alias(_PREFIX + "metadata_versions"),
         ball.struct.field("visibility").is_not_null().all()
         .alias(_PREFIX + "known_visibility"),
+        ball.struct.field("z").n_unique().alias("height_versions"),
+        ball.struct.field("visibility").n_unique()
+        .alias("visibility_versions"),
         pl.struct(
             ball.struct.field("x"), ball.struct.field("y")
         ).n_unique().alias(_PREFIX + "versions"),
-    ).filter(
+    )
+
+
+def _compatible_frame_keys(
+    df_in: pl.LazyFrame,
+    ball_fields: pl.Schema,
+) -> pl.LazyFrame:
+    """Find conflicting keys meeting production compatibility rules."""
+    return _frame_compatibility(df_in, ball_fields).filter(
         pl.col(_PREFIX + "finite")
         & pl.col(_PREFIX + "known_visibility")
         & (pl.col(_PREFIX + "metadata_versions") == 1)
@@ -134,6 +141,79 @@ def _coordinate_statistics(pairs: pl.LazyFrame) -> pl.LazyFrame:
     return means.join(_coordinate_diameters(pairs), on=_FRAME_KEY)
 
 
+def _within_reconciliation_tolerance(tolerance_m: float | None) -> pl.Expr:
+    """Apply the production distance screen with roundoff allowance."""
+    if tolerance_m is None:
+        return pl.lit(False)
+    return (
+        pl.col(BALL_SPREAD_COLUMN)
+        <= tolerance_m + BALL_RECONCILIATION_ROUNDOFF_M
+    ).fill_null(False)
+
+
+def coordinate_conflict_diagnostics(
+    df_in: pl.LazyFrame,
+    *,
+    tolerance_m: float | None = DEFAULT_BALL_RECONCILIATION_TOLERANCE_M,
+) -> pl.LazyFrame:
+    """Measure conflicts and report each reconciliation requirement.
+
+    Return one row per valid key with at least two distinct finite x/y
+    pairs. Measure spread even when some copies have missing values or
+    incompatible ball metadata. Report metadata agreement, finiteness,
+    distance screening, and final eligibility. None disables eligibility
+    while retaining diagnostic spreads. Preserve the input coordinates.
+    """
+    tolerance_m = _validate_tolerance(tolerance_m)
+    ball_fields = _validate_reconciliation_input(df_in)
+    compatibility = _frame_compatibility(df_in, ball_fields)
+    ball = pl.col("balls_smooth")
+    finite_xy = pl.all_horizontal(
+        ball.struct.field("x").is_finite(),
+        ball.struct.field("y").is_finite(),
+    ).fill_null(False)
+    pairs = _distinct_coordinate_pairs(
+        df_in.filter(finite_xy),
+        compatibility.select(_FRAME_KEY),
+    )
+    conflicts = pairs.group_by(_FRAME_KEY).len(
+        name="finite_coordinate_versions"
+    ).filter(pl.col("finite_coordinate_versions") > 1)
+    pairs = pairs.join(conflicts.select(_FRAME_KEY), on=_FRAME_KEY, how="semi")
+    return (
+        conflicts.join(_coordinate_diameters(pairs), on=_FRAME_KEY)
+        .join(compatibility, on=_FRAME_KEY)
+        .select(
+            *_FRAME_KEY,
+            "finite_coordinate_versions",
+            BALL_SPREAD_COLUMN,
+            pl.col(_PREFIX + "finite").alias("all_xyz_finite"),
+            "height_versions",
+            "visibility_versions",
+            pl.col(_PREFIX + "known_visibility").alias("all_visibility_known"),
+            pl.col(_PREFIX + "metadata_versions")
+            .alias("other_ball_field_versions"),
+            (
+                pl.col(_PREFIX + "known_visibility")
+                & (pl.col(_PREFIX + "metadata_versions") == 1)
+            ).alias("metadata_compatible"),
+            pl.lit(tolerance_m, dtype=pl.Float64).alias(BALL_TOLERANCE_COLUMN),
+        )
+        .with_columns(
+            _within_reconciliation_tolerance(tolerance_m)
+            .alias("within_tolerance")
+        )
+        .with_columns(
+            (
+                pl.col("all_xyz_finite")
+                & pl.col("metadata_compatible")
+                & pl.col("within_tolerance")
+            ).alias("reconciliation_eligible")
+        )
+        .sort(_FRAME_KEY)
+    )
+
+
 def _apply_reconciled_coordinates(
     df_in: pl.LazyFrame,
     statistics: pl.LazyFrame,
@@ -144,8 +224,8 @@ def _apply_reconciled_coordinates(
         statistics, on=_FRAME_KEY, how="left", validate="m:1",
         maintain_order="left",
     ).with_columns(
-        (pl.col(BALL_SPREAD_COLUMN) <= tolerance_m + 1e-12)
-        .fill_null(False).alias(BALL_RECONCILED_COLUMN),
+        _within_reconciliation_tolerance(tolerance_m)
+        .alias(BALL_RECONCILED_COLUMN),
         pl.lit(tolerance_m).alias(BALL_TOLERANCE_COLUMN),
     )
     return result.with_columns(
