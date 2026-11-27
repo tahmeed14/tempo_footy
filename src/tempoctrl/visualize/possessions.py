@@ -12,6 +12,8 @@ from matplotlib.animation import FuncAnimation
 from matplotlib.lines import Line2D
 from mplsoccer import Pitch
 
+from tempoctrl.visualize.coordinates import read_plot_frames
+
 DEFAULT_DATA_PATH = Path("data/analysis/possessions.parquet")
 PITCH_LENGTH = 105.0
 PITCH_WIDTH = 68.0
@@ -30,6 +32,10 @@ def load_dev_frame(
 
     ``possession_ids`` matches either development possession column, so both
     team-level and player-level possession IDs are accepted.
+
+    Align source player arrays with normalized balls when attacking
+    direction is supplied. Views without direction retain their input
+    coordinate frame.
     """
     filters: list[tuple[str, str, Any]] = [
         ("game_id", "==", game_id),
@@ -45,7 +51,7 @@ def load_dev_frame(
         "home_players_smooth",
         "away_players_smooth",
     ]
-    frame = pd.read_parquet(data_path, columns=columns, filters=filters)
+    frame = read_plot_frames(data_path, columns=columns, filters=filters)
     if possession_ids is not None:
         requested_ids = set(_normalise_ids(possession_ids))
         frame = frame[
@@ -1355,6 +1361,7 @@ def _load_dev_frames(
     end_frame: int | None,
     include_event_type: bool = False,
 ) -> pd.DataFrame:
+    """Load ordered frames with players aligned to normalized balls."""
     filters: list[tuple[str, str, Any]] = [("game_id", "==", game_id)]
     if start_frame is not None:
         filters.append(("framenum", ">=", start_frame))
@@ -1371,7 +1378,7 @@ def _load_dev_frames(
     ]
     if include_event_type:
         columns.append("possession_event_type")
-    frames = pd.read_parquet(data_path, columns=columns, filters=filters)
+    frames = read_plot_frames(data_path, columns=columns, filters=filters)
     if possession_ids is not None:
         requested_ids = set(_normalise_ids(possession_ids))
         frames = frames[
