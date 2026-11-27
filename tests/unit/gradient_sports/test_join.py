@@ -6,6 +6,9 @@ import polars as pl
 import pytest
 
 from tempoctrl.gradient_sports import join as join_module
+from tempoctrl.gradient_sports.event_eligibility import (
+    TRACKING_ELIGIBILITY_COLUMNS,
+)
 
 
 def _tracking_rows() -> pl.LazyFrame:
@@ -43,6 +46,8 @@ def _event_rows(duplicate: bool = False) -> pl.LazyFrame:
             "game_event_type": event_types,
             "possession_event_type": ["PA"] * count,
             "successful_pass_or_cross": [True] * count,
+            "initialnonevent": [False] * count,
+            "nonevent": [False] * count,
             "unneeded_source_field": ["discard"] * count,
         }
     ).lazy()
@@ -70,6 +75,7 @@ def test_valid_many_to_one_join_preserves_existing_behavior(
     assert result.height == 3
     assert set(result.columns) == {
         *join_module.KEEP_EVENT_COLUMNS,
+        *TRACKING_ELIGIBILITY_COLUMNS,
         "frame_number",
     }
     assert result.sort("frame_number").select(
@@ -260,7 +266,8 @@ def test_join_validation_leaves_tracking_unread_until_publication(
     assert tracking_reads == [3]
     assert result.height == 3
     assert set(result.columns) == {
-        *join_module.KEEP_EVENT_COLUMNS, "frame_number",
+        *join_module.KEEP_EVENT_COLUMNS,
+        *TRACKING_ELIGIBILITY_COLUMNS, "frame_number",
     }
     assert result.sort("frame_number").select(
         "frame_number", "game_event_type", "player_id"
@@ -365,7 +372,8 @@ def test_empty_events_preserve_all_unmatched_tracking_frames(
     result = join_module.possession_join(10514).collect()
 
     assert set(result.columns) == {
-        *join_module.KEEP_EVENT_COLUMNS, "frame_number",
+        *join_module.KEEP_EVENT_COLUMNS,
+        *TRACKING_ELIGIBILITY_COLUMNS, "frame_number",
     }
     assert result.sort("frame_number").select(
         "frame_number", "game_event_type", "player_id"

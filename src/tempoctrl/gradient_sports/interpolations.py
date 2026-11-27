@@ -4,6 +4,10 @@ from numbers import Integral
 
 import polars as pl
 
+from tempoctrl.gradient_sports.event_eligibility import (
+    ELIGIBILITY_SEGMENT_COLUMN,
+)
+
 BALL_COLUMN = "balls_smooth"
 FRAME_COLUMN = "framenum"
 GAME_COLUMN = "game_id"
@@ -316,6 +320,8 @@ def interpolate_ball_coordinates(
     not replaced by this missing-value interpolation step.
     """
     partition_columns = (GAME_COLUMN, possession_col)
+    if ELIGIBILITY_SEGMENT_COLUMN in df.collect_schema():
+        partition_columns = (*partition_columns, ELIGIBILITY_SEGMENT_COLUMN)
 
     return (
         df.pipe(

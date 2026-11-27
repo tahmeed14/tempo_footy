@@ -26,6 +26,53 @@ BALL_DTYPE = pl.Struct(
 )
 
 
+@pytest.mark.parametrize("missing_neighbors", [False, True])
+def test_disallowed_frame_resets_inference_and_movement(
+    missing_neighbors: bool,
+) -> None:
+    """Retain excluded source rows without bridging their boundary.
+
+    Five frames share a team. A successful passer at 2 is followed by
+    a disallowed receiver at 3, then the original player at 4--5.
+    Optionally remove coordinates at 2 and 4. Expect no synthetic pass
+    endpoint, no derived possession at 3, and no movement or gap fill
+    across 3. Source ownership remains available for audit. This catches
+    stale delivery propagation and reconnecting a repeated valid ID.
+    """
+    source = _tracking_frames({
+        "game_id": [1] * 5,
+        "framenum": [1, 2, 3, 4, 5],
+        "match_team_possession_id": ["team_1"] * 5,
+        "match_team_player_possession_id": ["A", "A", "B", "A", "A"],
+        "successful_pass_or_cross": [False, True, False, False, False],
+        "is_disallowed": [False, False, True, False, False],
+    })
+    if missing_neighbors:
+        source = source.with_columns(
+            pl.col("balls_smooth").struct.with_fields(
+                pl.when(pl.col("framenum").is_in([2, 4]))
+                .then(None).otherwise(pl.field("x")).alias("x"),
+                pl.when(pl.col("framenum").is_in([2, 4]))
+                .then(None).otherwise(pl.field("y")).alias("y"),
+            )
+        )
+    result = transform_possessions(source, frame_rate=30.0).collect()
+
+    assert result.height == 5
+    assert not result["is_synthetic_pass_end"].any()
+    assert result["match_team_player_possession_id"].to_list() == [
+        "A", "A", "B", "A", "A",
+    ]
+    assert result["dev_match_team_player_possession_id"].to_list() == [
+        "A", "A", None, "A", "A",
+    ]
+    assert result["ball_displacement"][2] is None
+    assert result["ball_displacement"][3] is None
+    assert not result["balls_smooth"].struct.field("is_imputed").any()
+    if not missing_neighbors:
+        assert result["delta_frame"].to_list() == [None, 1, None, None, 1]
+
+
 @pytest.fixture(autouse=True)
 def stub_attacking_directions(monkeypatch: pytest.MonkeyPatch) -> None:
     """Supply local direction metadata without reading private datasets.
@@ -41,6 +88,42 @@ def stub_attacking_directions(monkeypatch: pytest.MonkeyPatch) -> None:
         "scan_processed_files",
         lambda *args, **kwargs: directions,
     )
+
+
+def test_helpers_reset_on_disallowance_without_conflicts() -> None:
+    """Reset standalone helpers when only disallowance marks a boundary.
+
+    A completed pass is followed by a disallowed receiver, an empty
+    frame, then a valid receiver. Expect no derived ID on the excluded
+    frame or trailing gap and no synthetic endpoint. Original IDs remain
+    intact. This catches helpers requiring an unrelated conflict flag
+    before honoring known disallowance.
+    """
+    source = _tracking_frames({
+        "game_id": [1] * 4,
+        "framenum": [1, 2, 3, 4],
+        "match_team_possession_id": ["team_1"] * 4,
+        "match_team_player_possession_id": ["A", "B", None, "C"],
+        "successful_pass_or_cross": [True, False, False, False],
+        "is_disallowed": [False, True, False, False],
+    })
+    result = (
+        possessions_transform.fill_bounded_possessions_id(
+            source, possessions_transform.POSSESSION_COLUMNS,
+        )
+        .drop(POSSESSION_CONFLICT_COLUMN)
+        .pipe(possessions_transform.propagate_successful_delivery_possession)
+        .pipe(possessions_transform.create_synthetic_final_pass_frame)
+        .collect()
+    )
+    assert result.height == 4
+    assert not result["is_synthetic_pass_end"].any()
+    assert result["dev_match_team_player_possession_id"].to_list() == [
+        "A", None, None, "C",
+    ]
+    assert result["match_team_player_possession_id"].to_list() == [
+        "A", "B", None, "C",
+    ]
 
 
 def _tracking_frames(data: dict[str, list[object]]) -> pl.LazyFrame:

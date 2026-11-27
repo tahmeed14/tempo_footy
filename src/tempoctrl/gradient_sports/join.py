@@ -5,6 +5,11 @@ from tempfile import TemporaryDirectory
 
 import polars as pl
 
+from tempoctrl.gradient_sports.event_eligibility import (
+    EVENT_FLAG_COLUMNS,
+    attach_tracking_eligibility,
+)
+
 JOIN_KEYS = ("game_id", "game_event_id", "possession_event_id")
 JOIN_ISSUES_DIR = Path("data/investigate/join_issues")
 JOIN_KEY_COUNT_COLUMN = "join_key_count"
@@ -23,6 +28,7 @@ KEEP_EVENT_COLUMNS = (
     "game_event_type",
     "possession_event_type",
     "successful_pass_or_cross",
+    *EVENT_FLAG_COLUMNS,
 )
 
 
@@ -127,7 +133,7 @@ def possession_join(match_id: int | str) -> pl.LazyFrame:
             )
         raise error
 
-    return df_tracking.join(
+    joined = df_tracking.join(
         df_events,
         on=JOIN_KEYS,
         how="left",
@@ -136,6 +142,7 @@ def possession_join(match_id: int | str) -> pl.LazyFrame:
         nulls_equal=True,
         validate="m:1",
     )
+    return attach_tracking_eligibility(joined, df_events)
 
 
 def possession_load(

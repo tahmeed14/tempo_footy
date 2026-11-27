@@ -11,6 +11,11 @@ from tempoctrl.gradient_sports.ball_coordinates import (
     reconcile_ball_coordinates,
 )
 from tempoctrl.gradient_sports.ball_metrics import add_ball_metrics
+from tempoctrl.gradient_sports.event_eligibility import (
+    DISALLOWED_COLUMN,
+    ELIGIBILITY_SEGMENT_COLUMN,
+    TRACKING_ELIGIBILITY_COLUMNS,
+)
 from tempoctrl.gradient_sports.frame_rates import FrameRateSpec
 from tempoctrl.gradient_sports.ingest import scan_processed_files
 from tempoctrl.gradient_sports.interpolations import (
@@ -61,6 +66,16 @@ PITCH_LENGTH_METERS = 105.0
 PITCH_HALF_LENGTH_METERS = PITCH_LENGTH_METERS / 2
 PITCH_THIRD_BOUNDARY_METERS = PITCH_LENGTH_METERS / 6
 PITCH_THIRD_DTYPE = pl.Enum(["Defensive", "Middle", "Attacking"])
+
+
+def _inference_boundary(df: pl.LazyFrame) -> pl.Expr:
+    """Reset possession inference at conflicts or disallowed frames."""
+    schema = df.collect_schema()
+    return pl.any_horizontal(
+        pl.col(column).fill_null(False)
+        for column in (POSSESSION_CONFLICT_COLUMN, DISALLOWED_COLUMN)
+        if column in schema
+    )
 
 
 def validate_possession_columns(df_in: pl.LazyFrame) -> pl.LazyFrame:
@@ -197,40 +212,41 @@ def fill_bounded_possessions_id(
     frame_columns = {
         column: f"__frame_{column}" for column in possession_columns
     }
+    df = df.sort(SORT_COLUMNS, maintain_order=True).with_columns(
+        pl.any_horizontal(
+            pl.col(column).drop_nulls().n_unique().over(SORT_COLUMNS) > 1
+            for column in possession_columns
+        ).alias(POSSESSION_CONFLICT_COLUMN)
+    )
+    boundary = _inference_boundary(df)
+    disallowed = (
+        pl.col(DISALLOWED_COLUMN).fill_null(False)
+        if DISALLOWED_COLUMN in df.collect_schema() else pl.lit(False)
+    )
     return (
-        df.sort(SORT_COLUMNS, maintain_order=True)
-        .with_columns(
-            pl.any_horizontal(
-                pl.col(column).drop_nulls().n_unique().over(SORT_COLUMNS) > 1
-                for column in possession_columns
-            ).alias(POSSESSION_CONFLICT_COLUMN)
-        )
-        .with_columns(
-            pl.col(POSSESSION_CONFLICT_COLUMN)
-            .cast(pl.UInt32)
-            .cum_sum()
-            .over("game_id")
+        df.with_columns(
+            boundary.cast(pl.UInt32).cum_sum().over("game_id")
             .alias(_POSSESSION_SEGMENT_COLUMN),
             *(
-                pl.when(~pl.col(POSSESSION_CONFLICT_COLUMN))
+                pl.when(~boundary)
                 .then(pl.col(column).drop_nulls().first().over(SORT_COLUMNS))
                 .alias(frame_column)
                 for column, frame_column in frame_columns.items()
-            )
+            ),
         )
         .with_columns(
             *(
-                pl.coalesce(
+                pl.when(~disallowed).then(pl.coalesce(
                     pl.col(column),
-                    pl.when(~pl.col(POSSESSION_CONFLICT_COLUMN)).then(
+                    pl.when(~boundary).then(
                         _bounded_possession_id(
                             frame_column,
                             partition_columns=(
                                 "game_id", _POSSESSION_SEGMENT_COLUMN,
                             ),
-                        )
+                        ),
                     ),
-                ).alias(f"dev_{column}")
+                )).alias(f"dev_{column}")
                 for column, frame_column in frame_columns.items()
             )
         )
@@ -280,15 +296,17 @@ def propagate_successful_delivery_possession(
         _CURRENT_POSSESSION_COLUMN, _SUCCESSFUL_DELIVERY_COLUMN,
     ]
     schema = df_in.collect_schema()
-    if POSSESSION_CONFLICT_COLUMN in schema:
+    if any(column in schema for column in (
+        POSSESSION_CONFLICT_COLUMN, DISALLOWED_COLUMN,
+    )):
         df_in = df_in.with_columns(
-            pl.col(POSSESSION_CONFLICT_COLUMN)
+            _inference_boundary(df_in)
             .cast(pl.UInt32)
             .cum_sum()
             .over("game_id")
             .alias(_POSSESSION_SEGMENT_COLUMN)
         )
-        possession_id = pl.when(~pl.col(POSSESSION_CONFLICT_COLUMN)).then(
+        possession_id = pl.when(~_inference_boundary(df_in)).then(
             possession_id
         )
         partition_columns = ("game_id", _POSSESSION_SEGMENT_COLUMN)
@@ -392,15 +410,16 @@ def create_synthetic_final_pass_frame(
     previous_team = "__previous_team_possession_id"
     previous_success = "__previous_successful_player_possession_id"
     has_conflict_flags = POSSESSION_CONFLICT_COLUMN in schema
-    conflict_aggregations = (
-        [pl.col(POSSESSION_CONFLICT_COLUMN).any()]
-        if has_conflict_flags else []
-    )
+    boundary_columns = [
+        column for column in (
+            POSSESSION_CONFLICT_COLUMN, DISALLOWED_COLUMN,
+        ) if column in schema
+    ]
 
     frame_state = (
         df_in.group_by(SORT_COLUMNS)
         .agg(
-            *conflict_aggregations,
+            *(pl.col(column).any() for column in boundary_columns),
             pl.col("match_team_player_possession_id")
             .drop_nulls()
             .first()
@@ -421,21 +440,24 @@ def create_synthetic_final_pass_frame(
             ),
             *(
                 pl.col(column).first()
-                for column in ("period", *BALL_RECONCILIATION_COLUMNS)
+                for column in (
+                    "period", ELIGIBILITY_SEGMENT_COLUMN,
+                    *BALL_RECONCILIATION_COLUMNS,
+                )
                 if column in schema
             ),
         )
     )
     partition_columns = ("game_id",)
-    if has_conflict_flags:
+    if boundary_columns:
         frame_state = frame_state.sort(SORT_COLUMNS).with_columns(
-            pl.col(POSSESSION_CONFLICT_COLUMN)
+            _inference_boundary(df_in)
             .cast(pl.UInt32)
             .cum_sum()
             .over("game_id")
             .alias(_POSSESSION_SEGMENT_COLUMN),
             *(
-                pl.when(~pl.col(POSSESSION_CONFLICT_COLUMN))
+                pl.when(~_inference_boundary(df_in))
                 .then(pl.col(column)).alias(column)
                 for column in (
                     receiver_player, frame_player, frame_team,
@@ -475,12 +497,18 @@ def create_synthetic_final_pass_frame(
         **{column: pl.col(column) for column in TRACKING_COLUMNS},
         **{
             column: pl.col(column)
-            for column in ("period", *BALL_RECONCILIATION_COLUMNS)
+            for column in (
+                "period", ELIGIBILITY_SEGMENT_COLUMN,
+                *BALL_RECONCILIATION_COLUMNS,
+            )
             if column in schema
         },
     }
     if has_conflict_flags:
         synthetic_values[POSSESSION_CONFLICT_COLUMN] = pl.lit(False)
+    for column in TRACKING_ELIGIBILITY_COLUMNS[2:]:
+        if column in schema:
+            synthetic_values[column] = pl.lit(False)
     source_schema = {
         column: dtype
         for column, dtype in schema.items()
@@ -599,6 +627,36 @@ def label_pitch_thirds(df_in: pl.LazyFrame) -> pl.LazyFrame:
 
 def _infer_possession_ids(df_in: pl.LazyFrame) -> pl.LazyFrame:
     """Infer possessions using touch evidence and preserve source IDs."""
+    schema = df_in.collect_schema()
+    df_in = df_in.with_columns(
+        *(
+            pl.lit(None, dtype=pl.Boolean).alias(column)
+            for column in TRACKING_ELIGIBILITY_COLUMNS[:2]
+            if column not in schema
+        ),
+        *(
+            pl.lit(False).alias(column)
+            for column in TRACKING_ELIGIBILITY_COLUMNS[2:]
+            if column not in schema
+        ),
+    )
+    original_ids = "__eligibility_source_possession_ids"
+    df_in = (
+        df_in.sort(SORT_COLUMNS, maintain_order=True)
+        .with_columns(
+            pl.struct(POSSESSION_COLUMNS).alias(original_ids),
+            pl.col(DISALLOWED_COLUMN).any().over(SORT_COLUMNS),
+        )
+        .with_columns(
+            pl.col(DISALLOWED_COLUMN).cast(pl.UInt32).cum_sum()
+            .over("game_id").alias(ELIGIBILITY_SEGMENT_COLUMN),
+            pl.when(~pl.col(DISALLOWED_COLUMN))
+            .then(pl.col(POSSESSION_COLUMNS)).name.keep(),
+        )
+        .with_columns(
+            pl.col(ELIGIBILITY_SEGMENT_COLUMN).max().over(SORT_COLUMNS)
+        )
+    )
     end_frames = _overlapping_initial_touch_end_frames(df_in)
     if end_frames is not None:
         marker = "__sparse_initial_touch_end"
@@ -630,7 +688,9 @@ def _infer_possession_ids(df_in: pl.LazyFrame) -> pl.LazyFrame:
         inferred = inferred.with_columns(
             pl.col(source_ids).struct.field(*POSSESSION_COLUMNS)
         ).drop(source_ids)
-    return inferred
+    return inferred.with_columns(
+        pl.col(original_ids).struct.field(*POSSESSION_COLUMNS)
+    ).drop(original_ids)
 
 
 def transform_possessions(
@@ -663,7 +723,7 @@ def transform_possessions(
         .pipe(label_pitch_thirds)
         .pipe(
             add_ball_metrics,
-            "dev_match_team_possession_id",
+            ("dev_match_team_possession_id", ELIGIBILITY_SEGMENT_COLUMN),
             frame_rate=frame_rate,
         )
     )

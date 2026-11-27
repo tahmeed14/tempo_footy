@@ -12,6 +12,10 @@ from tempoctrl.gradient_sports.ball_coordinates import (
     BALL_RECONCILIATION_COLUMNS,
     DEFAULT_BALL_RECONCILIATION_TOLERANCE_M,
 )
+from tempoctrl.gradient_sports.event_eligibility import (
+    ELIGIBILITY_SEGMENT_COLUMN,
+    TRACKING_ELIGIBILITY_COLUMNS,
+)
 from tempoctrl.gradient_sports.frame_rates import FrameRateSpec
 from tempoctrl.gradient_sports.ingest import scan_processed_files
 from tempoctrl.gradient_sports.possessions_transform import (
@@ -41,6 +45,8 @@ FRAME_LEVEL_ORDER = (
     "formattedgameclock",
     "is_synthetic_pass_end",
     POSSESSION_CONFLICT_COLUMN,
+    *TRACKING_ELIGIBILITY_COLUMNS,
+    ELIGIBILITY_SEGMENT_COLUMN,
     *BALL_RECONCILIATION_COLUMNS,
     "pitch_third",
     "balls_smooth",
