@@ -1,7 +1,17 @@
 """Transform model data and categorical reference levels."""
 
+import math
+
 import pandas as pd
 import polars as pl
+
+from tempoctrl.gradient_sports.tempo_metrics import finite_movement_segments
+
+UPPER_TEMPO_MPS = 40.0
+UPPER_SEGMENT_SPEED_MPS = 200.0
+MODEL_POSSESSION_KEYS = (
+    "game_id", "match_team_possession_id", "match_team_player_possession_id",
+)
 
 PITCH_THIRD_ORDER = pl.Enum(
     [
@@ -57,16 +67,85 @@ MODEL_ENUM_COLUMNS = [
 
 
 # FIXME:
-def filter_model_data(df: pl.LazyFrame) -> pl.LazyFrame:
-    """Filter observations that are unsuitable for model fitting."""
-    return df.filter(
-        pl.col("ball_speed_tempo_player").is_not_null(),
+def filter_model_data(
+    df: pl.LazyFrame,
+    *,
+    upper_tempo_mps: float | None = UPPER_TEMPO_MPS,
+) -> pl.LazyFrame:
+    """Filter model inputs with an optional strict upper tempo bound.
+
+    None retains every finite positive tempo passing the context rules.
+    The production default is 40 m/s; sensitivity investigations
+    can disable that bound without duplicating the other filters.
+    """
+    if upper_tempo_mps is not None and (
+        isinstance(upper_tempo_mps, bool)
+        or not math.isfinite(upper_tempo_mps) or upper_tempo_mps <= 0
+    ):
+        raise ValueError(
+            "upper_tempo_mps must be finite and positive or None."
+        )
+    tempo = pl.col("ball_speed_tempo_player")
+    filtered = df.filter(
+        tempo.is_finite(), tempo > 0,
         pl.col("starting_pitch_third").is_not_null(),
-        pl.col("ball_speed_tempo_player") > 0,
-        pl.col("ball_speed_tempo_player") < 25,
         pl.col("setpiecetype") != "Drop Kick",
         pl.col("first_touch_ballheight") != "N/A",
         pl.col("setpiecetype") == "Open Play",
+    )
+    if upper_tempo_mps is not None:
+        filtered = filtered.filter(tempo < upper_tempo_mps)
+    return filtered
+
+
+def filter_possessions_by_segment_speed(
+    df: pl.LazyFrame,
+    frames: pl.LazyFrame,
+    *,
+    upper_segment_speed_mps: float = UPPER_SEGMENT_SPEED_MPS,
+) -> pl.LazyFrame:
+    """Exclude whole player possessions containing a segment at the limit.
+
+    Attribute finite movements to inferred owners, including synthetic
+    pass endpoints. Group on game, team possession, and player
+    possession. Require movement coverage for every input model key;
+    stale or incomplete frame data must not silently bypass screening.
+    Retain original model columns and values without recomputing BST.
+    """
+    if (
+        isinstance(upper_segment_speed_mps, bool)
+        or not math.isfinite(upper_segment_speed_mps)
+        or upper_segment_speed_mps <= 0
+    ):
+        raise ValueError(
+            "upper_segment_speed_mps must be finite and positive."
+        )
+    maxima = finite_movement_segments(frames).select(
+        "game_id",
+        pl.col("dev_match_team_possession_id")
+        .alias("match_team_possession_id"),
+        pl.col("dev_match_team_player_possession_id")
+        .alias("match_team_player_possession_id"),
+        "ball_speed",
+    ).filter(pl.all_horizontal(
+        pl.col(key).is_not_null() for key in MODEL_POSSESSION_KEYS
+    )).group_by(MODEL_POSSESSION_KEYS).agg(
+        pl.col("ball_speed").max().alias("__maximum_segment_speed_mps")
+    ).collect().lazy()
+    missing = df.select(MODEL_POSSESSION_KEYS).join(
+        maxima.select(MODEL_POSSESSION_KEYS),
+        on=MODEL_POSSESSION_KEYS, how="anti",
+    ).limit(5).collect()
+    if missing.height:
+        raise ValueError(
+            "Missing finite movement segments for model possessions: "
+            f"{missing.to_dicts()}. Rebuild consistent model and frame data."
+        )
+    rejected = maxima.filter(
+        pl.col("__maximum_segment_speed_mps") >= upper_segment_speed_mps
+    ).select(MODEL_POSSESSION_KEYS)
+    return df.join(
+        rejected, on=MODEL_POSSESSION_KEYS, how="anti", maintain_order="left",
     )
 
 
@@ -212,10 +291,20 @@ def polars_enum_to_ordered_pandas(
     return pd_df
 
 
-def transform_model_data(df: pl.LazyFrame) -> pl.LazyFrame:
-    """Apply the complete model-data transformation."""
+def transform_model_data(
+    df: pl.LazyFrame | pl.DataFrame,
+    *,
+    upper_tempo_mps: float | None = UPPER_TEMPO_MPS,
+) -> pl.LazyFrame | pl.DataFrame:
+    """Curate model inputs with the 40 m/s BST default or an override.
+
+    None disables only the upper BST bound for sensitivity analyses.
+    Context filters, categorical levels, and sequence standardization
+    are identical to the default production transformation. The model
+    loader applies whole-possession segment screening before this step.
+    """
     return (
-        df.pipe(filter_model_data)  # FIXME:
+        df.pipe(filter_model_data, upper_tempo_mps=upper_tempo_mps)
         .pipe(reclassify_setpiece_type)
         .pipe(categorize_defender_num_challenges)
         .pipe(lock_reference_levels)
