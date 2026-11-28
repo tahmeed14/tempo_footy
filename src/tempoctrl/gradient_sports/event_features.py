@@ -2,6 +2,10 @@
 
 import polars as pl
 
+from tempoctrl.gradient_sports.event_eligibility import (
+    disallowed_event_expression,
+)
+
 
 # GAME STATE FEATURES
 def create_team_scores(df_in: pl.DataFrame) -> pl.DataFrame:
@@ -108,8 +112,10 @@ def create_num_challenges(df_in: pl.DataFrame) -> pl.DataFrame:
     return df_in.with_columns(
         pl.when(pl.col("match_team_player_possession_id").is_not_null())
         .then(
-            pl.col("pe_possessioneventtype")
-            .eq("CH")
+            (
+                pl.col("pe_possessioneventtype").eq("CH")
+                & ~disallowed_event_expression(df_in)
+            )
             .sum()
             .over("gameid", "match_team_player_possession_id")
         )
@@ -121,7 +127,10 @@ def create_num_challenges(df_in: pl.DataFrame) -> pl.DataFrame:
 def create_pass_outcome(df_in: pl.DataFrame) -> pl.DataFrame:
     """Identify successful passes and crosses in each event."""
     return df_in.with_columns(
-        pl.when(pl.col("pe_possessioneventtype").is_in(["PA", "CR"]))
+        pl.when(
+            pl.col("pe_possessioneventtype").is_in(["PA", "CR"])
+            & ~disallowed_event_expression(df_in)
+        )
         .then(
             pl.coalesce(["pe_passoutcometype", "pe_crossoutcometype"]) == "C"
         )

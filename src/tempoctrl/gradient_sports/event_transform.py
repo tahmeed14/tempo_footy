@@ -18,6 +18,7 @@ INITIAL_TOUCH_COLUMNS = (
 
 GAME_EVENTS_COLUMNS = (
     "gameEventType",
+    "initialNonEvent",
     "playerId",
     "playerName",
     "teamId",
@@ -32,6 +33,7 @@ GAME_EVENTS_COLUMNS = (
 
 POSSESSION_EVENTS_COLUMNS = (
     "possessionEventType",
+    "nonEvent",
     "formattedGameClock",
     "linesBrokenType",
     "pressureType",
@@ -199,11 +201,17 @@ def select_events_columns(df_in: pl.DataFrame) -> pl.DataFrame:
 
     # loop through the struct selections then through the fields for
     # each struct, creating a list of fields to select from df
-    nested_fields = [
-        pl.col(struct_column).struct.field(field).alias(f"{prefix}{field}")
-        for struct_column, prefix, fields in struct_selections
-        for field in fields
-    ]
+    nested_fields = []
+    for struct_column, prefix, fields in struct_selections:
+        available = df_in.schema[struct_column].to_schema()
+        for field in fields:
+            if field not in available and field in (
+                "initialNonEvent", "nonEvent",
+            ):
+                value = pl.lit(None, dtype=pl.Boolean)
+            else:
+                value = pl.col(struct_column).struct.field(field)
+            nested_fields.append(value.alias(f"{prefix}{field}"))
 
     return df_in.select(
         *EVENT_MAIN_COLUMNS,

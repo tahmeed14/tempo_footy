@@ -708,6 +708,7 @@ def test_transform_possessions_adds_synthetic_pass_endpoint(
     frames = pl.DataFrame(
         {
             "game_id": [1, 1],
+            "period": [1, 1],
             "framenum": [100, 101],
             "match_team_possession_id": ["team_1", "team_1"],
             "match_team_player_possession_id": ["passer", "receiver"],

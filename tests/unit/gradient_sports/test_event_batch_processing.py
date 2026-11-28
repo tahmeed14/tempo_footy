@@ -141,6 +141,41 @@ def _raw_match_events(
     )
 
 
+def test_event_pipeline_preserves_disallowed_flags() -> None:
+    """Keep Boolean disallowance flags through full event processing.
+
+    Six retained rows include true, false, and null parent/action
+    flags. Expect the same values and original event numbers after
+    transforms, feature creation, and cleanup. This catches silently
+    discarded flags and treating unknown flags as confirmed false.
+    """
+    source = _raw_match_events(101, False).with_row_index(
+        "event_number", offset=1,
+    ).with_columns(
+        pl.col("gameEvents").struct.with_fields(
+            pl.when(pl.col("event_number") == 3).then(None)
+            .otherwise(pl.col("event_number") == 2)
+            .alias("initialNonEvent"),
+        ),
+        pl.col("possessionEvents").struct.with_fields(
+            pl.when(pl.col("event_number") == 3).then(None)
+            .otherwise(pl.col("event_number") == 2)
+            .alias("nonEvent"),
+        ),
+    )
+    result = source.pipe(transform_events).pipe(features_events).pipe(
+        cleanup_events,
+    )
+    assert result.select(
+        "event_number", "initialnonevent", "nonevent",
+    ).rows() == [
+        (1, False, False), (2, True, True), (3, None, None),
+        (5, False, False), (6, False, False), (7, False, False),
+    ]
+    assert result.schema["initialnonevent"] == pl.Boolean
+    assert result.schema["nonevent"] == pl.Boolean
+
+
 @pytest.mark.parametrize(
     ("setpiece_code", "setpiece_label"),
     [
@@ -167,7 +202,7 @@ def test_event_pipeline_starts_possessions_for_reclassified_setpieces(
 
     Expected:
         Scanning, transformation, features, and cleanup retain all six
-        rows and 31 output columns, with no joins or unmatched records.
+        rows and 33 output columns, with no joins or unmatched records.
         Each match has flags True, True, False and possession suffixes
         1, 2, 2 for both team and player IDs. The restart retains its
         readable label. Batch processing exactly equals separate runs.
@@ -204,7 +239,7 @@ def test_event_pipeline_starts_possessions_for_reclassified_setpieces(
         ]
     )
     assert_frame_equal(batch, separate)
-    assert batch.shape == (6, 31)
+    assert batch.shape == (6, 33)
     for game_id in (101, 202):
         match = batch.filter(pl.col("game_id") == game_id)
         assert match["event_number"].to_list() == [1, 2, 3]
@@ -245,7 +280,7 @@ def test_combined_event_processing_matches_separate_matches(
     Expected:
         No joins occur and no unmatched rows are removed. The scanner,
         transform_events, features_events, and cleanup_events retain six
-        rows for match 101 and seven for match 202: 13 rows, 31 columns.
+        rows for match 101 and seven for match 202: 13 rows, 33 columns.
         Values, column order, dtypes, and row order match separate
         processing. Event numbers retain filtering gaps. Score,
         possession IDs, challenge counts, null states, and pass outcomes
@@ -302,7 +337,11 @@ def test_combined_event_processing_matches_separate_matches(
     )
 
     assert_frame_equal(actual, expected)
-    assert actual.shape == (13, 31)
+    assert actual.shape == (13, 33)
+    assert actual.schema["initialnonevent"] == pl.Boolean
+    assert actual.schema["nonevent"] == pl.Boolean
+    assert actual["initialnonevent"].null_count() == 13
+    assert actual["nonevent"].null_count() == 13
     assert actual.schema["event_number"] == pl.UInt32
     assert actual.schema["home_score"] == pl.Int32
     assert actual.schema["game_state_goal_diff"] == pl.Int32
