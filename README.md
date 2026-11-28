@@ -217,7 +217,7 @@ before atomic replacement, preserving prior outputs after handled write or
 replacement failures.
 
 Possession processing first reconciles close ball estimates at the same
-`(game_id, period, framenum)`. The primary planar tolerance is **0.05 m**:
+`(game_id, period, framenum)`. The primary planar tolerance is **1.0 m**:
 all estimates must be finite, agree on height and other ball metadata, and
 have known matching visibility. If the maximum pairwise x/y separation is
 within the tolerance, each distinct pair receives equal weight in the mean.
@@ -230,6 +230,19 @@ is recorded for compatible conflicting frames, including those exceeding
 the tolerance; it is null for agreeing, incomplete, or incompatible frames.
 Count unique physical keys rather than event/synthetic rows when reporting
 reconciliation coverage.
+
+Processed events retain the provider's `initialNonEvent` and `nonEvent`
+flags as `initialnonevent` and `nonevent`. A true initial flag excludes
+the identified player possession from tempo eligibility; a true action
+flag excludes that action's annotated tracking frame. Disallowed
+possessions also exclude their inclusive tracking start/end intervals.
+Source tracking rows and possession IDs remain available for audit.
+Integrated outputs resolve exclusion flags by parent and action IDs
+independently, so a conflicting compound join key cannot conceal a known
+disallowed action. The event metadata join still requires the exact key.
+Every copy of an excluded frame is ineligible. Possession propagation,
+synthetic pass endpoints, interpolation, and movement history reset at
+these boundaries. Null flags remain unknown and do not trigger exclusion.
 
 For sensitivity runs, pass `ball_reconciliation_tolerance_m=None` to
 `pipelines.pipeline_possessions.run_pipeline` to disable reconciliation,
@@ -259,6 +272,17 @@ bash scripts/reproduce_model_df.sh
 
 This reads `data/analysis/modeldata_v0.parquet` and writes the curated model
 dataframe to `data/analysis/model_data_vFINAL.parquet`.
+
+Model curation retains player possessions with positive finite BST strictly
+below **40 m/s** and excludes a whole player possession if any eligible
+movement segment is **at or above 200 m/s**. Segment screening reads
+`data/analysis/possessions.parquet`, using inferred possession ownership,
+including synthetic pass endpoints. The frame data and model data must come
+from a consistent pipeline run; missing movement coverage raises an error.
+These are practical modeling restrictions, not validated physical limits.
+Underlying tracking, possession metrics, and uncapped model data are retained
+for audit. Retained BST values remain unchanged, and sequence covariates are
+standardized after screening.
 
 ### 3. Fit the model
 
