@@ -246,6 +246,126 @@ def test_pause_metadata_is_transparent_to_possession_counters() -> None:
     ]
 
 
+@pytest.mark.parametrize("delivery_type", ["PA", "CR"])
+@pytest.mark.parametrize("outcome", ["C", "B", None])
+@pytest.mark.parametrize("new_spell_action", ["IT", "CH", "PA"])
+def test_new_parent_after_delivery_starts_same_player_spell(
+    delivery_type: str,
+    outcome: str | None,
+    new_spell_action: str,
+) -> None:
+    """Separate same-player spells after any pass/cross attempt.
+
+    Input has two spells by player 11, then player 12. An action after
+    release within the first parent remains in that spell; the next
+    parent starts at a touch, challenge, or delivery. Completion may be
+    unknown.
+    Expect IDs 1,1,1,2,2,3 in one team possession, preserving all rows.
+    This catches merged spells, release-row splits, and success-only
+    boundaries.
+    """
+    events = _possession_events(
+        event_number=[1, 2, 3, 4, 5, 6],
+        event_type=["OTB"] * 6,
+        team_id=[1] * 6,
+        team_name=["Lions"] * 6,
+        player_id=[11, 11, 11, 11, 11, 12],
+    ).with_columns(
+        pl.Series("gameeventid", [10, 10, 10, 20, 20, 30]),
+        pl.Series("pe_possessioneventtype", [
+            "IT", delivery_type, "CH", new_spell_action, "PA", "IT",
+        ]),
+        pl.lit(outcome, dtype=pl.String).alias("pe_passoutcometype"),
+        pl.lit(outcome, dtype=pl.String).alias("pe_crossoutcometype"),
+    )
+
+    result = add_possession_identifiers(events)
+
+    assert result["match_team_player_possession_id"].to_list() == [
+        "10517_Lions_11_1", "10517_Lions_11_1", "10517_Lions_11_1",
+        "10517_Lions_11_2", "10517_Lions_11_2", "10517_Lions_12_3",
+    ]
+    assert result["match_team_possession_id"].to_list() == [
+        "10517_Lions_1",
+    ] * 6
+    assert result.select(events.columns).equals(events)
+
+
+@pytest.mark.parametrize(
+    ("action", "initial_non", "action_non", "parent", "splits"),
+    [
+        ("CH", False, False, 10, False),
+        ("PA", False, True, 10, False),
+        ("CR", True, False, 10, False),
+        ("PA", None, None, 10, True),
+        ("PA", False, False, None, False),
+    ],
+)
+def test_only_known_allowed_deliveries_seed_new_spells(
+    action: str,
+    initial_non: bool | None,
+    action_non: bool | None,
+    parent: int | None,
+    splits: bool,
+) -> None:
+    """Require release evidence before splitting at a changed parent.
+
+    Three same-player rows change parent twice. The first action may
+    be a challenge, excluded delivery, or lack a parent ID. Expect a
+    single split only for a known allowed delivery, with unknown flags
+    permitted. This catches unconditional parent splits and repeated
+    splits from an old release.
+    """
+    events = _possession_events(
+        event_number=[1, 2, 3],
+        event_type=["OTB"] * 3,
+        team_id=[1] * 3,
+        team_name=["Lions"] * 3,
+        player_id=[11] * 3,
+    ).with_columns(
+        pl.Series("gameeventid", [parent, 20, 30], dtype=pl.Int64),
+        pl.Series("pe_possessioneventtype", [action, "IT", "IT"]),
+        pl.Series("ge_initialnonevent", [initial_non, False, False]),
+        pl.Series("pe_nonevent", [action_non, False, False]),
+    )
+
+    result = add_possession_identifiers(events)
+
+    last_id = "10517_Lions_11_2" if splits else "10517_Lions_11_1"
+    assert result["match_team_player_possession_id"].to_list() == [
+        "10517_Lions_11_1", last_id, last_id,
+    ]
+
+
+def test_delivery_boundaries_ignore_unknown_rows_and_isolate_matches() -> None:
+    """Keep release history local while skipping unowned annotations.
+
+    Interleave two matches with equal parent IDs. Match one releases,
+    has a null-player annotation, then starts another same-player
+    parent. Match two changes parent without a release. Expect only
+    match one's new spell to split and the unowned row to stay null.
+    This catches cross-match history and lost releases in null rows.
+    """
+    events = _possession_events(
+        event_number=[1, 1, 2, 2, 3],
+        event_type=["OTB"] * 5,
+        team_id=[1] * 5,
+        team_name=["Lions"] * 5,
+        player_id=[11, 11, None, 11, 11],
+    ).with_columns(
+        pl.Series("gameid", [1, 2, 1, 2, 1]),
+        pl.Series("gameeventid", [10, 10, 99, 20, 20]),
+        pl.Series("pe_possessioneventtype", ["PA", "IT", None, "IT", "IT"]),
+    )
+
+    result = add_possession_identifiers(events)
+
+    assert result["match_team_player_possession_id"].to_list() == [
+        "1_Lions_11_1", "2_Lions_11_1", None,
+        "2_Lions_11_1", "1_Lions_11_2",
+    ]
+
+
 def test_drop_foul_events_removes_only_supplemental_foul_rows() -> None:
     """Drop uppercase FOUL rows while preserving nulls and other types.
     """
