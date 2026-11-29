@@ -59,3 +59,8 @@ src/tempoctrl/reproduce_model.ipynb
 src/tempoctrl/reproduce_visuals.ipynb
 
 temp.py
+
+!notebooks/research_investigations/interpolation/
+notebooks/research_investigations/interpolation/*
+!notebooks/research_investigations/interpolation/*.py
+!notebooks/research_investigations/interpolation/*.md
