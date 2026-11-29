@@ -981,3 +981,70 @@ def test_validation_rejects_incompatible_ball_schemas(
             possession_col="possession_id",
             max_gap=1,
         )
+
+
+@pytest.mark.parametrize(
+    "frame_numbers",
+    [list(range(1, 5)) * 2, list(range(1, 9))],
+    ids=["reset-frame-numbers", "continuous-frame-numbers"],
+)
+def test_isolates_periods_with_reused_possession_ids(
+    frame_numbers: list[int],
+) -> None:
+    """Keep coordinate anchors and duplicate-frame selection within periods.
+
+    Behavior:
+        Separate periods even when game, possession and eligibility
+        segment IDs agree, while filling bounded gaps within each period.
+
+    Input:
+        Two periods share a custom possession and eligibility segment.
+        Each contains an internal gap plus a gap open toward halftime.
+        Frame numbers either restart or continue across the boundary.
+
+    Expected:
+        The internal x/y pairs become (1, 2) and (12, 24). The trailing
+        first-period and leading second-period gaps remain missing.
+        Row order, count and period labels are preserved.
+
+    Guards against:
+        Cross-period anchors, duplicate-frame collisions after a frame
+        reset, and losing period isolation with a custom possession key.
+    """
+    frames = pl.DataFrame(
+        {
+            "game_id": [1] * 8,
+            "period": [1] * 4 + [2] * 4,
+            "framenum": frame_numbers,
+            "custom_possession": ["shared"] * 8,
+            "possession_eligibility_segment": [0] * 8,
+            "balls_smooth": [
+                {"x": 0.0, "y": 0.0},
+                None,
+                {"x": 2.0, "y": 4.0},
+                None,
+                None,
+                {"x": 10.0, "y": 20.0},
+                None,
+                {"x": 14.0, "y": 28.0},
+            ],
+        },
+        schema_overrides={"balls_smooth": BALL_DTYPE},
+    )
+    result = interpolate_ball_coordinates(
+        frames.lazy(), possession_col="custom_possession",
+    ).collect()
+
+    assert result.height == 8
+    assert result["period"].equals(frames["period"])
+    assert result["framenum"].equals(frames["framenum"])
+    ball = result["balls_smooth"]
+    assert ball.struct.field("x").to_list() == [
+        0.0, 1.0, 2.0, None, None, 10.0, 12.0, 14.0,
+    ]
+    assert ball.struct.field("y").to_list() == [
+        0.0, 2.0, 4.0, None, None, 20.0, 24.0, 28.0,
+    ]
+    assert ball.struct.field("is_imputed").to_list() == [
+        False, True, False, False, False, False, True, False,
+    ]

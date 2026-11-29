@@ -308,7 +308,8 @@ def interpolate_ball_coordinates(
     """Linearly interpolate short, bounded ball-coordinate gaps.
 
     Interpolation uses numerical frame distance within each game and
-    possession. Only the first row at a duplicate frame participates.
+    possession, partitioned by period when that column is available.
+    Only the first row at a duplicate frame participates.
     Rows where both x and y are null require observed coordinates on
     both sides whose frame difference contains at most ``max_gap``
     frames. ``max_gap`` must be a positive integer; Boolean and floating
@@ -319,8 +320,11 @@ def interpolate_ball_coordinates(
     source coordinates are retained, excluded from anchor selection, and
     not replaced by this missing-value interpolation step.
     """
+    schema = df.collect_schema()
     partition_columns = (GAME_COLUMN, possession_col)
-    if ELIGIBILITY_SEGMENT_COLUMN in df.collect_schema():
+    if "period" in schema:
+        partition_columns = (*partition_columns, "period")
+    if ELIGIBILITY_SEGMENT_COLUMN in schema:
         partition_columns = (*partition_columns, ELIGIBILITY_SEGMENT_COLUMN)
 
     return (
