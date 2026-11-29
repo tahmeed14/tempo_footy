@@ -7,6 +7,9 @@ import pytest
 from polars.testing import assert_frame_equal
 
 from tempoctrl.gradient_sports import possessions_transform
+from tempoctrl.gradient_sports.event_transform import (
+    create_player_possession_id,
+)
 from tempoctrl.gradient_sports.possessions_load import (
     FRAME_LEVEL_ORDER,
     possessions_load,
@@ -15,6 +18,7 @@ from tempoctrl.gradient_sports.possessions_transform import (
     POSSESSION_CONFLICT_COLUMN,
     transform_possessions,
 )
+from tempoctrl.gradient_sports.tempo_metrics import aggregate_possession_tempo
 
 BALL_DTYPE = pl.Struct(
     {
@@ -24,6 +28,71 @@ BALL_DTYPE = pl.Struct(
         "z": pl.Float64,
     }
 )
+
+
+def test_same_player_spells_keep_completed_delivery_movement() -> None:
+    """Carry corrected event IDs through inference and tempo aggregation.
+
+    Two completed passes by player 11 belong to separate parent events
+    before player 12 receives. Ten tracking frames have unit x/y steps
+    at one FPS, with unannotated flight frames before both receptions.
+    Expect two synthetic endpoints, one at each reception, and player
+    displacements of 4*sqrt(2), 4*sqrt(2), sqrt(2). Incoming movement
+    belongs once to the delivering spell, even for the same player.
+    This catches corrected IDs being merged or flight being lost or
+    counted twice downstream.
+    """
+    events = pl.DataFrame({
+        "gameid": [1] * 5,
+        "gameeventid": [10, 10, 20, 20, 30],
+        "ge_teamname": ["Lions"] * 5,
+        "ge_playerid": [11, 11, 11, 11, 12],
+        "match_possession_id": [1] * 5,
+        "match_team_possession_id": ["team_1"] * 5,
+        "pe_possessioneventtype": ["IT", "PA", "IT", "PA", "IT"],
+    })
+    ids = create_player_possession_id(events)[
+        "match_team_player_possession_id"
+    ].to_list()
+    source = _tracking_frames({
+        "game_id": [1] * 10,
+        "framenum": list(range(10)),
+        "match_team_possession_id": ["team_1"] * 10,
+        "match_team_player_possession_id": [
+            ids[0], None, ids[1], None, ids[2],
+            None, ids[3], None, ids[4], ids[4],
+        ],
+        "successful_pass_or_cross": [
+            False, None, True, None, False,
+            None, True, None, False, False,
+        ],
+    })
+
+    frames = transform_possessions(source, frame_rate=1.0).collect()
+    synthetic = frames.filter("is_synthetic_pass_end")
+    players = aggregate_possession_tempo(
+        frames.lazy(), "player",
+    ).collect().sort("player_possession_sequence_number")
+
+    assert ids == [
+        "1_Lions_11_1", "1_Lions_11_1", "1_Lions_11_2",
+        "1_Lions_11_2", "1_Lions_12_3",
+    ]
+    assert frames.height == 12
+    assert synthetic["framenum"].to_list() == [4, 8]
+    assert synthetic["dev_match_team_player_possession_id"].to_list() == [
+        ids[0], ids[2],
+    ]
+    assert players["match_team_player_possession_id"].to_list() == [
+        ids[0], ids[2], ids[4],
+    ]
+    assert players["total_ball_displacement"].to_list() == pytest.approx(
+        [4 * 2**0.5, 4 * 2**0.5, 2**0.5],
+    )
+    assert players["elapsed_frames"].to_list() == [4, 4, 1]
+    assert players["ball_speed_tempo_player"].to_list() == pytest.approx(
+        [2**0.5] * 3,
+    )
 
 
 @pytest.mark.parametrize("missing_neighbors", [False, True])

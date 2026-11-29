@@ -187,6 +187,23 @@ and previous stage versions are not retained.
 
 Processed event files are regenerated for selected matches; unrelated event
 files and possession lookup rows are preserved.
+
+Player possessions also split when a new known `gameEventId` follows an
+allowed pass/cross attempt in the preceding known game event, even when
+the identified player and team possession stay the same. This applies to
+completed and unsuccessful attempts and unknown outcomes. The release
+action stays in the original spell; the next spell starts at the new
+event's first possession-bearing row. A parent event change alone does
+not split a spell, and excluded delivery annotations cannot seed a split.
+Completed pass flight remains attributed to the delivering spell.
+
+After changing this boundary rule, rebuild events, integration,
+possessions, model data, and final model curation in that order. IDs and
+sequence covariates downstream of a new boundary can change. Refit the
+model before reporting results for rebuilt inputs. Player lookup and
+tracking preprocessing can be reused. Existing source identity conflicts
+and missing intervening touches are not resolved by this rule.
+
 All event files and the updated lookup are written to temporary locations
 and checked against their source data before publication. Match files are
 replaced first and the shared lookup last. Handled replacement failures

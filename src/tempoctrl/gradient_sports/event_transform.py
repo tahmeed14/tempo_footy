@@ -2,6 +2,10 @@
 
 import polars as pl
 
+from tempoctrl.gradient_sports.event_eligibility import (
+    disallowed_event_expression,
+)
+
 EVENT_MAIN_COLUMNS = (
     "event_number",
     "gameId",
@@ -485,13 +489,54 @@ def create_team_possession_id(df_in: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _new_spell_after_delivery(
+    df_in: pl.DataFrame,
+    player_has_team_possession: pl.Expr,
+) -> pl.Expr:
+    """Split at a new known parent after a valid pass/cross attempt.
+
+    Follow source event order within each match. Ignore rows without
+    possession ownership or a parent ID when comparing parents. A
+    release stays in its original spell; only entry into the next
+    parent creates a boundary. Excluded actions cannot seed a split.
+    Legacy callers without action/parent columns retain the existing
+    player/team boundary rule.
+    """
+    required = {"gameeventid", "pe_possessioneventtype"}
+    if not required <= set(df_in.columns):
+        return pl.lit(False)
+
+    known_parent = player_has_team_possession & pl.col(
+        "gameeventid"
+    ).is_not_null()
+    previous_parent = (
+        pl.when(known_parent).then(pl.col("gameeventid"))
+        .forward_fill().shift().over("gameid")
+    )
+    delivery = (
+        known_parent
+        & pl.col("pe_possessioneventtype").is_in(["PA", "CR"])
+        & ~disallowed_event_expression(df_in)
+    )
+    previous_delivery_parent = (
+        pl.when(delivery).then(pl.col("gameeventid"))
+        .forward_fill().shift().over("gameid")
+    )
+    return (
+        known_parent
+        & (pl.col("gameeventid") != previous_parent)
+        & (previous_parent == previous_delivery_parent)
+    ).fill_null(False)
+
+
 def create_player_possession_id(df_in: pl.DataFrame) -> pl.DataFrame:
     """Create individual player-possession identifiers.
 
     Flag a new player possession when the player or team possession
-    changes. Rows without a player or team possession remain transparent
-    to the counter. Cumulatively number valid player possessions and combine
-    the game, team, player, and possession values into a unique identifier.
+    changes, or a new parent game event follows a pass/cross attempt.
+    Rows without a player or team possession remain transparent to the
+    counter. Number valid spells and combine game, team, player, and
+    sequence values into a unique identifier.
 
     Args:
         df_in: Event data containing player and team-possession fields.
@@ -531,7 +576,11 @@ def create_player_possession_id(df_in: pl.DataFrame) -> pl.DataFrame:
     player_possession_index = (
         (
             player_has_team_possession
-            & (player_changed | team_possession_changed)
+            & (
+                player_changed
+                | team_possession_changed
+                | _new_spell_after_delivery(df_in, player_has_team_possession)
+            )
         )
         .cum_sum()
         .over("gameid")
