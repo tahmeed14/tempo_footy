@@ -509,6 +509,10 @@ def scan_processed_files(
 ) -> pl.LazyFrame:
     """Lazily scan one Parquet file or every file in a directory.
 
+    Directory discovery includes only immediate regular Parquet files.
+    Reject repeated resolved paths, including relative-path and symlink
+    aliases, before scanning. Distinct files retain all source rows.
+
     Args:
         df_path: One or more integrated match-level Parquet files, or a
             directory containing such files.
@@ -519,6 +523,7 @@ def scan_processed_files(
 
     Raises:
         FileNotFoundError: If the path or Parquet files do not exist.
+        ValueError: If the selection contains repeated resolved paths.
 
     """
     if isinstance(df_path, (str, Path)):
@@ -530,7 +535,10 @@ def scan_processed_files(
                 )
             parquet_files = [input_path]
         elif input_path.is_dir():
-            parquet_files = sorted(input_path.glob("*.parquet"))
+            parquet_files = sorted(
+                path for path in input_path.glob("*.parquet")
+                if path.is_file()
+            )
         else:
             raise FileNotFoundError(
                 f"Integrated data path does not exist: {input_path}"
@@ -555,6 +563,17 @@ def scan_processed_files(
         raise FileNotFoundError(
             f"No integrated Parquet files found in: {input_path}"
         )
+
+    paths_by_resolved_path: dict[Path, Path] = {}
+    for parquet_path in parquet_files:
+        resolved_path = parquet_path.resolve()
+        if resolved_path in paths_by_resolved_path:
+            raise ValueError(
+                "Duplicate processed Parquet input: "
+                f"{paths_by_resolved_path[resolved_path]} and {parquet_path} "
+                f"resolve to {resolved_path}"
+            )
+        paths_by_resolved_path[resolved_path] = parquet_path
 
     lf_out = pl.scan_parquet(parquet_files)
 

@@ -28,6 +28,19 @@ _POSSESSION_COLUMNS: dict[PossessionLevel, str] = {
 }
 
 
+def finite_movement_segments(df: pl.LazyFrame) -> pl.LazyFrame:
+    """Select measured finite movements with a positive frame interval.
+
+    Preserve source ownership and synthetic endpoints. Use the saved
+    metrics without reconnecting observations or recalculating speeds.
+    """
+    return df.filter(
+        pl.col("ball_speed").is_finite()
+        & pl.col("ball_displacement").is_finite()
+        & (pl.col("delta_frame") > 0)
+    )
+
+
 def _validate_tempo_inputs(
     df: pl.LazyFrame,
     level: PossessionLevel,

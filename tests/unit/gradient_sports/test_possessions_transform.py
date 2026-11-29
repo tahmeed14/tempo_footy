@@ -4,6 +4,9 @@ import polars as pl
 import pytest
 
 import tempoctrl.gradient_sports.possessions_transform as transform_module
+from tempoctrl.gradient_sports.interpolations import (
+    interpolate_ball_coordinates,
+)
 from tempoctrl.gradient_sports.possessions_transform import (
     _flip_if_attacking_left,
     _successful_delivery_id,
@@ -705,6 +708,7 @@ def test_transform_possessions_adds_synthetic_pass_endpoint(
     frames = pl.DataFrame(
         {
             "game_id": [1, 1],
+            "period": [1, 1],
             "framenum": [100, 101],
             "match_team_possession_id": ["team_1", "team_1"],
             "match_team_player_possession_id": ["passer", "receiver"],
@@ -947,6 +951,90 @@ def test_normalize_ball_coordinates_handles_null_ball_values() -> None:
         },
     ]
     assert result.schema["balls_smooth"] == ball_dtype
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected_x", "expected_y"),
+    [("L", -10.0, 2.0), ("R", 10.0, -2.0),
+     (None, 10.0, -2.0), ("UNKNOWN", 10.0, -2.0)],
+)
+def test_normalization_retains_extra_fields_and_struct_schema(
+    direction: str | None,
+    expected_x: float,
+    expected_y: float,
+) -> None:
+    """Keep imputation and quality metadata while reflecting only x/y.
+
+    Input has one ball struct with nonstandard field order, a Boolean
+    imputation marker, null Float32 confidence, nested quality metadata,
+    and an unrelated row ID. Test left, right, null, and unknown attack
+    directions. Expect exact field order/dtypes and unchanged metadata,
+    visibility, and height. Catch dropping extra fields, moving them, or
+    changing provenance while normalizing coordinates.
+    """
+    ball_dtype = pl.Struct({
+        "is_imputed": pl.Boolean,
+        "x": pl.Float64,
+        "confidence": pl.Float32,
+        "y": pl.Float64,
+        "z": pl.Float64,
+        "visibility": pl.String,
+        "quality": pl.Struct({"method": pl.String, "score": pl.Int8}),
+    })
+    source = pl.DataFrame({
+        "row_id": [7],
+        "attacking_team_direction": pl.Series([direction], dtype=pl.String),
+        "balls_smooth": [{
+            "is_imputed": True,
+            "x": 10.0,
+            "confidence": None,
+            "y": -2.0,
+            "z": 1.5,
+            "visibility": "occluded",
+            "quality": {"method": "linear", "score": 3},
+        }],
+    }, schema_overrides={"balls_smooth": ball_dtype}).lazy()
+
+    result = normalize_ball_coordinates(source).collect()
+
+    assert result.schema["balls_smooth"] == ball_dtype
+    assert result["row_id"].to_list() == [7]
+    assert result["attacking_team_direction"].to_list() == [direction]
+    assert result["balls_smooth"].to_list() == [{
+        "is_imputed": True,
+        "x": expected_x,
+        "confidence": None,
+        "y": expected_y,
+        "z": 1.5,
+        "visibility": "occluded",
+        "quality": {"method": "linear", "score": 3},
+    }]
+
+
+def test_normalization_preserves_the_interpolation_rerun_guard() -> None:
+    """Retain the marker that prevents unintentional repeat interpolation.
+
+    Input is one left-attacking frame already marked as imputed within
+    a player possession. After normalization, expect interpolation to
+    reject the input unless overwrite is explicitly requested. This
+    exercises both production helpers and catches silently stripping
+    the marker and treating a prior estimate as an observed coordinate.
+    """
+    source = pl.DataFrame({
+        "game_id": [1],
+        "framenum": [10],
+        "dev_match_team_player_possession_id": ["P"],
+        "attacking_team_direction": ["L"],
+        "balls_smooth": [{
+            "visibility": "occluded", "x": 10.0, "y": 2.0, "z": 0.0,
+            "is_imputed": True,
+        }],
+    }).lazy()
+
+    normalized = normalize_ball_coordinates(source)
+
+    with pytest.raises(ValueError, match="already been interpolated"):
+        interpolate_ball_coordinates(normalized)
 
 
 def test_label_pitch_thirds_assigns_boundaries_explicitly() -> None:

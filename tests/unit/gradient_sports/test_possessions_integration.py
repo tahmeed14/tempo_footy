@@ -1,10 +1,18 @@
 """Test Gradient Sports possession transformations."""
 
+from pathlib import Path
+
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
 from tempoctrl.gradient_sports import possessions_transform
+from tempoctrl.gradient_sports.possessions_load import (
+    FRAME_LEVEL_ORDER,
+    possessions_load,
+)
 from tempoctrl.gradient_sports.possessions_transform import (
+    POSSESSION_CONFLICT_COLUMN,
     transform_possessions,
 )
 
@@ -16,6 +24,53 @@ BALL_DTYPE = pl.Struct(
         "z": pl.Float64,
     }
 )
+
+
+@pytest.mark.parametrize("missing_neighbors", [False, True])
+def test_disallowed_frame_resets_inference_and_movement(
+    missing_neighbors: bool,
+) -> None:
+    """Retain excluded source rows without bridging their boundary.
+
+    Five frames share a team. A successful passer at 2 is followed by
+    a disallowed receiver at 3, then the original player at 4--5.
+    Optionally remove coordinates at 2 and 4. Expect no synthetic pass
+    endpoint, no derived possession at 3, and no movement or gap fill
+    across 3. Source ownership remains available for audit. This catches
+    stale delivery propagation and reconnecting a repeated valid ID.
+    """
+    source = _tracking_frames({
+        "game_id": [1] * 5,
+        "framenum": [1, 2, 3, 4, 5],
+        "match_team_possession_id": ["team_1"] * 5,
+        "match_team_player_possession_id": ["A", "A", "B", "A", "A"],
+        "successful_pass_or_cross": [False, True, False, False, False],
+        "is_disallowed": [False, False, True, False, False],
+    })
+    if missing_neighbors:
+        source = source.with_columns(
+            pl.col("balls_smooth").struct.with_fields(
+                pl.when(pl.col("framenum").is_in([2, 4]))
+                .then(None).otherwise(pl.field("x")).alias("x"),
+                pl.when(pl.col("framenum").is_in([2, 4]))
+                .then(None).otherwise(pl.field("y")).alias("y"),
+            )
+        )
+    result = transform_possessions(source, frame_rate=30.0).collect()
+
+    assert result.height == 5
+    assert not result["is_synthetic_pass_end"].any()
+    assert result["match_team_player_possession_id"].to_list() == [
+        "A", "A", "B", "A", "A",
+    ]
+    assert result["dev_match_team_player_possession_id"].to_list() == [
+        "A", "A", None, "A", "A",
+    ]
+    assert result["ball_displacement"][2] is None
+    assert result["ball_displacement"][3] is None
+    assert not result["balls_smooth"].struct.field("is_imputed").any()
+    if not missing_neighbors:
+        assert result["delta_frame"].to_list() == [None, 1, None, None, 1]
 
 
 @pytest.fixture(autouse=True)
@@ -35,6 +90,42 @@ def stub_attacking_directions(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def test_helpers_reset_on_disallowance_without_conflicts() -> None:
+    """Reset standalone helpers when only disallowance marks a boundary.
+
+    A completed pass is followed by a disallowed receiver, an empty
+    frame, then a valid receiver. Expect no derived ID on the excluded
+    frame or trailing gap and no synthetic endpoint. Original IDs remain
+    intact. This catches helpers requiring an unrelated conflict flag
+    before honoring known disallowance.
+    """
+    source = _tracking_frames({
+        "game_id": [1] * 4,
+        "framenum": [1, 2, 3, 4],
+        "match_team_possession_id": ["team_1"] * 4,
+        "match_team_player_possession_id": ["A", "B", None, "C"],
+        "successful_pass_or_cross": [True, False, False, False],
+        "is_disallowed": [False, True, False, False],
+    })
+    result = (
+        possessions_transform.fill_bounded_possessions_id(
+            source, possessions_transform.POSSESSION_COLUMNS,
+        )
+        .drop(POSSESSION_CONFLICT_COLUMN)
+        .pipe(possessions_transform.propagate_successful_delivery_possession)
+        .pipe(possessions_transform.create_synthetic_final_pass_frame)
+        .collect()
+    )
+    assert result.height == 4
+    assert not result["is_synthetic_pass_end"].any()
+    assert result["dev_match_team_player_possession_id"].to_list() == [
+        "A", None, None, "C",
+    ]
+    assert result["match_team_player_possession_id"].to_list() == [
+        "A", "B", None, "C",
+    ]
+
+
 def _tracking_frames(data: dict[str, list[object]]) -> pl.LazyFrame:
     """Build typed tracking frames for possession transform tests.
 
@@ -52,6 +143,7 @@ def _tracking_frames(data: dict[str, list[object]]) -> pl.LazyFrame:
     """
     frame_count = len(data["game_id"])
     defaults: dict[str, list[object]] = {
+        "period": [1] * frame_count,
         "balls_smooth": [
             {
                 "visibility": "visible",
@@ -526,3 +618,328 @@ def test_rejects_missing_required_columns() -> None:
 
     with pytest.raises(ValueError, match="Missing possession columns"):
         transform_possessions(frames, frame_rate=29.97)
+
+
+@pytest.mark.parametrize("tolerance,expected_x,applied", [
+    (0.05, 0.05, True), (None, 0.03, False), (0.01, 0.03, False),
+])
+def test_reconciliation_precedes_synthetic_endpoints_and_is_published(
+    tmp_path: Path,
+    tolerance: float | None,
+    expected_x: float,
+    applied: bool,
+) -> None:
+    """Publish reconciled receiver observations and a matching endpoint.
+
+    Starting datasets:
+        Three integrated events contain a successful passer at frame 1
+        and two receiver annotations at frame 2, with ball x=0.03/0.07.
+        Local metadata supplies one attacking direction at 25 FPS.
+
+    Expected:
+        The real loader publishes four frame rows and both tempo files.
+        The three source event IDs survive with no unmatched metadata.
+        Under 5 cm, both receiver rows and the synthetic endpoint use
+        x=0.05 and carry applied flags; None/1 cm retain source x values
+        and the existing first-copy endpoint. Period, spread, tolerance,
+        and flags appear in the frame schema. The passer's endpoint speed
+        is 1.25 m/s when enabled and 0.75 m/s otherwise.
+
+    Guards against:
+        Reconciliation after synthetic insertion, collapsed events,
+        ignored configuration, and lost provenance during publication.
+    """
+    source = _tracking_frames({
+        "game_id": [1, 1, 1], "framenum": [1, 2, 2],
+        "event_number": [1, 2, 3],
+        "game_event_id": [10, 20, 20],
+        "formattedgameclock": ["00:00", "00:01", "00:01"],
+        "possession_event_id": [10, 20, 21],
+        "match_team_possession_id": ["team_1"] * 3,
+        "match_team_player_possession_id": ["passer", "receiver", "receiver"],
+        "possession_event_type": ["PA", "IT", "CH"],
+        "successful_pass_or_cross": [True, None, None],
+        "balls_smooth": [
+            {"visibility": "ESTIMATED", "x": x, "y": 0.0, "z": 1.0}
+            for x in [0.0, 0.03, 0.07]
+        ],
+    }).collect()
+    input_path = tmp_path / "1.parquet"
+    source.write_parquet(input_path)
+    paths = possessions_load(
+        input_path, "frames.parquet", output_dir=tmp_path / "analysis",
+        frame_rate={1: 25.0}, ball_reconciliation_tolerance_m=tolerance,
+    )
+    assert len(paths) == 3
+    assert all(path.is_file() for path in paths)
+    result = pl.read_parquet(paths[0])
+    assert result.columns == list(FRAME_LEVEL_ORDER)
+    assert result.height == 4
+    assert result["period"].to_list() == [1, 1, 1, 1]
+    originals = result.filter(~pl.col("is_synthetic_pass_end"))
+    assert originals["possession_event_id"].to_list() == [10, 20, 21]
+    synthetic = result.filter("is_synthetic_pass_end")
+    assert synthetic["balls_smooth"].struct.field("x").item() == (
+        pytest.approx(expected_x)
+    )
+    assert synthetic["ball_speed"].item() == pytest.approx(expected_x * 25)
+    assert synthetic["ball_coordinates_reconciled"].item() is applied
+    assert synthetic["ball_reconciliation_tolerance_m"].item() == tolerance
+    assert originals["ball_coordinates_reconciled"].to_list() == [
+        False, applied, applied,
+    ]
+    receiver_x = originals.filter(pl.col("framenum") == 2)[
+        "balls_smooth"
+    ].struct.field("x").to_list()
+    assert receiver_x == pytest.approx(
+        [0.05, 0.05] if applied else [0.03, 0.07]
+    )
+    assert_frame_equal(pl.read_parquet(input_path), source)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflict_flags_survive_transforms_and_publication(
+    tmp_path: Path,
+    reverse: bool,
+) -> None:
+    """Preserve conflicts through the real possession loader and writer.
+
+    Starting datasets:
+        Twelve integrated rows include a successful passer, conflicting
+        team/player IDs at frame 3, later unseeded observations, and a
+        new successful delivery ending at frame 10. A fixture supplies
+        unique attacking directions for both teams.
+
+    Expected:
+        Publish all three outputs. Frame output has FRAME_LEVEL_ORDER,
+        twelve original rows and one synthetic endpoint at frame 10.
+        All source annotations survive, the three conflict rows are
+        flagged, and ambiguous rows retain null derived IDs. No endpoint
+        appears at or across the conflict; the valid new endpoint has a
+        false conflict flag. Input reversal gives the same ownership.
+
+    Guards against:
+        Lost diagnostic columns, stale delivery history, synthetic rows
+        created from arbitrary conflict winners, and dropped records.
+        Exercises scanning, filling, propagation, synthetic endpoints,
+        interpolation, movement metrics, aggregation, and publication.
+    """
+    source = _tracking_frames({
+        "game_id": [1] * 12,
+        "period": [1] * 12,
+        "framenum": [1, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10],
+        "game_event_id": [1] * 12,
+        "player_id": list(range(1, 13)),
+        "event_number": list(range(1, 13)),
+        "possession_event_id": [10] * 12,
+        "formattedgameclock": ["00:01"] * 12,
+        "match_team_possession_id": [
+            "team_1", None, "team_1", "team_2", None, None,
+            "team_1", None, "team_1", "team_1", None, "team_1",
+        ],
+        "match_team_player_possession_id": [
+            "P", None, "P", "Q", None, None,
+            "P", None, "R", "R", None, "C",
+        ],
+        "possession_event_type": ["PA"] * 12,
+        "successful_pass_or_cross": [
+            True, None, True, True, None, None,
+            False, None, False, True, None, False,
+        ],
+    }).collect()
+    incoming = source.reverse() if reverse else source
+    input_path = tmp_path / "1.parquet"
+    incoming.write_parquet(input_path)
+
+    paths = possessions_load(
+        input_path, "frames.parquet", output_dir=tmp_path / "analysis",
+        frame_rate={1: 25.0},
+    )
+
+    assert len(paths) == 3
+    assert all(path.is_file() for path in paths)
+    result = pl.read_parquet(paths[0])
+    assert result.columns == list(FRAME_LEVEL_ORDER)
+    assert result.height == 13
+    assert result.schema[POSSESSION_CONFLICT_COLUMN] == pl.Boolean
+    assert result[POSSESSION_CONFLICT_COLUMN].sum() == 3
+    assert result[POSSESSION_CONFLICT_COLUMN].null_count() == 0
+    synthetic = result.filter("is_synthetic_pass_end")
+    assert synthetic.select(
+        "framenum", "dev_match_team_player_possession_id",
+        POSSESSION_CONFLICT_COLUMN,
+    ).rows() == [(10, "R", False)]
+    originals = result.filter(~pl.col("is_synthetic_pass_end"))
+    source_columns = [
+        "framenum", "match_team_possession_id",
+        "match_team_player_possession_id", "player_id",
+    ]
+    assert_frame_equal(
+        originals.select(source_columns).sort("player_id"),
+        source.select(source_columns).sort("player_id"),
+    )
+    assert originals.sort("player_id")[
+        "dev_match_team_player_possession_id"
+    ].to_list() == [
+        "P", "P", "P", "Q", None, None,
+        "P", None, "R", "R", "R", "C",
+    ]
+
+
+def test_team_boundary_stops_delivery_in_the_transform_pipeline() -> None:
+    """Stop a passer before another team's unannotated player frames.
+
+    Input has six frames: successful P in team 1, an unknown gap, team 2
+    beginning before player Q is known, and a trailing unknown player.
+    Expect six source rows with derived P/P/null/null/Q/null and no
+    synthetic endpoints. Team 2's frames must not inherit P. Direction,
+    interpolation, and movement columns remain present. This exercises
+    the real transform chain and catches a boundary guard applied only
+    in direct helper calls or an endpoint fabricated after the stop.
+    """
+    frames = _tracking_frames({
+        "game_id": [1] * 6,
+        "framenum": [1, 2, 3, 4, 5, 6],
+        "match_team_possession_id": [
+            "team_1", None, "team_2", None, "team_2", "team_2",
+        ],
+        "match_team_player_possession_id": [
+            "P", None, None, None, "Q", None,
+        ],
+        "successful_pass_or_cross": [True, None, None, None, False, None],
+    })
+
+    result = transform_possessions(frames, frame_rate=25.0).collect()
+
+    assert result.height == 6
+    assert result["dev_match_team_player_possession_id"].to_list() == [
+        "P", "P", None, None, "Q", None,
+    ]
+    assert result["is_synthetic_pass_end"].sum() == 0
+    assert result["match_team_player_possession_id"].to_list() == [
+        "P", None, None, None, "Q", None,
+    ]
+    assert {"attacking_team_direction", "ball_speed", "balls_smooth"} <= (
+        set(result.columns)
+    )
+
+
+@pytest.mark.parametrize(
+    ("completed", "interior_annotated", "expect_endpoint"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+)
+def test_sparse_initial_touch_end_marker_keeps_pass_with_receiver(
+    completed: bool,
+    interior_annotated: bool,
+    expect_endpoint: bool,
+) -> None:
+    """Use interval timing to ignore a repeated touch for inference.
+
+    Nine integrated frames contain a continuous initial-touch interval
+    and a sparse interval whose end overlaps a completed pass. Expect
+    nine original rows with unchanged source IDs and game metadata.
+    A completed pass next to an isolated end marker gets one synthetic
+    endpoint at the same-team reception. With an unsuccessful pass or
+    an interior label, the end frame retains its original owner. This
+    exercises filling, propagation, and endpoint creation, and catches
+    either a stale boundary or a blanket mask of interval ends.
+    """
+    continuous = {"start_frame": 1, "end_frame": 3}
+    sparse = {"start_frame": 10, "end_frame": 13}
+    frames = _tracking_frames({
+        "game_id": [1] * 9,
+        "framenum": [1, 2, 3, 10, 11, 12, 13, 14, 15],
+        "game_event_id": [
+            6, 6, 6, 7, 7 if interior_annotated else None, 8, 7, None, 9,
+        ],
+        "game_event": [
+            continuous, continuous, continuous, sparse,
+            sparse if interior_annotated else None, None, sparse, None,
+            None,
+        ],
+        "possession_event_id": [None] * 5 + [80, None, None, None],
+        "possession_event_type": [
+            "IT", "IT", "IT", "IT", "IT" if interior_annotated else None,
+            "PA", "IT", None, "IT",
+        ],
+        "match_team_possession_id": [
+            "team_1", "team_1", "team_1", "team_2",
+            "team_2" if interior_annotated else None, "team_1", "team_2",
+            None, "team_1",
+        ],
+        "match_team_player_possession_id": [
+            "earlier", "earlier", "earlier", "other",
+            "other" if interior_annotated else None, "passer", "other",
+            None, "receiver",
+        ],
+        "successful_pass_or_cross": [None] * 5 + [
+            completed, None, None, None,
+        ],
+    })
+
+    result = transform_possessions(frames, frame_rate=25.0).collect()
+    originals = result.filter(~pl.col("is_synthetic_pass_end"))
+    synthetic = result.filter("is_synthetic_pass_end")
+    source_columns = [
+        "framenum", "game_event_id", "game_event", "possession_event_id",
+        "possession_event_type", "match_team_possession_id",
+        "match_team_player_possession_id",
+    ]
+    assert_frame_equal(
+        originals.select(source_columns),
+        frames.select(source_columns).collect(),
+    )
+    assert originals.select(
+        "dev_match_team_possession_id", "dev_match_team_player_possession_id",
+    ).rows() == [
+        ("team_1", "earlier"),
+        ("team_1", "earlier"),
+        ("team_1", "earlier"),
+        ("team_2", "other"),
+        ("team_2", "other") if interior_annotated else (None, None),
+        ("team_1", "passer"),
+        ("team_1", "passer") if expect_endpoint else ("team_2", "other"),
+        ("team_1", "passer") if expect_endpoint else (None, None),
+        ("team_1", "receiver"),
+    ]
+    assert synthetic.select(
+        "framenum", "dev_match_team_player_possession_id",
+    ).rows() == ([(15, "passer")] if expect_endpoint else [])
+
+
+@pytest.mark.parametrize(
+    ("passer_team", "receiver_team", "endpoint_count"),
+    [
+        ("team_1", "team_2", 0),
+        ("team_1", "team_1", 1),
+        (None, "team_1", 1),
+        ("team_1", None, 1),
+    ],
+)
+def test_immediate_pass_endpoint_respects_known_team_change(
+    passer_team: str | None,
+    receiver_team: str | None,
+    endpoint_count: int,
+) -> None:
+    """Block a cross-team endpoint while retaining both source frames.
+
+    The input has a successful passer followed immediately by a new
+    player. Expect the two original rows and one synthetic row when the
+    teams agree or a team ID is missing. Expect no synthetic row across
+    a known change, even though propagation sees no gap to stop. This
+    catches an endpoint rule that checks only player possession.
+    """
+    frames = _tracking_frames({
+        "game_id": [1, 1],
+        "framenum": [1, 2],
+        "match_team_possession_id": [passer_team, receiver_team],
+        "match_team_player_possession_id": ["passer", "next_player"],
+        "successful_pass_or_cross": [True, None],
+    })
+
+    result = transform_possessions(frames, frame_rate=25.0).collect()
+
+    assert result.filter("is_synthetic_pass_end").height == endpoint_count
+    assert result.filter(~pl.col("is_synthetic_pass_end")).select(
+        "framenum", "dev_match_team_player_possession_id",
+    ).rows() == [(1, "passer"), (2, "next_player")]

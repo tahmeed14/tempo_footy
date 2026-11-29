@@ -322,7 +322,7 @@ def test_event_pipeline_outputs_are_ready_for_downstream_joins(
 
     Expected:
         All selected sources are staged. Processing and lookup writing
-        each run once. Every selected match has a three-row, 31-column
+        each run once. Every selected match has a three-row, 33-column
         event file with numbers 1, 2, 3 and isolated scores. The shared
         lookup has one six-column identity row per match. The existing
         downstream many-to-one join keeps all three tracking rows and
@@ -382,7 +382,7 @@ def test_event_pipeline_outputs_are_ready_for_downstream_joins(
         )
         assert staged_path.is_file()
         output = pl.read_parquet(path)
-        assert output.shape == (3, 31)
+        assert output.shape == (3, 33)
         assert output["game_id"].to_list() == [game_id] * 3
         assert output["event_number"].to_list() == [1, 2, 3]
         assert output["home_score"].to_list() == (
@@ -567,7 +567,7 @@ def test_pipeline_repairs_cached_match_identity_before_processing(
     Expected:
         The pipeline restages valid raw 101 automatically. Its staged
         file has only gameId 101, and its processed file has three rows
-        and 31 columns identifying game_id 101. The shared lookup has
+        and 33 columns identifying game_id 101. The shared lookup has
         one match-101 identity row. No joins or unmatched-row filtering
         occur and no match-202 event file is written.
 
@@ -590,7 +590,7 @@ def test_pipeline_repairs_cached_match_identity_before_processing(
     )
     assert pl.read_parquet(staged_path)["gameId"].to_list() == [101, 101, 101]
     output = pl.read_parquet(paths[0])
-    assert output.shape == (3, 31)
+    assert output.shape == (3, 33)
     assert output["game_id"].to_list() == [101, 101, 101]
     lookup = pl.read_parquet(paths[1])
     assert lookup.shape == (1, 6)

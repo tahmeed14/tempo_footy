@@ -8,6 +8,9 @@ import pytest
 
 from pipelines import pipeline_integrate
 from tempoctrl.gradient_sports.join import KEEP_EVENT_COLUMNS
+from tempoctrl.gradient_sports.event_eligibility import (
+    TRACKING_ELIGIBILITY_COLUMNS,
+)
 
 
 @pytest.mark.parametrize(
@@ -68,6 +71,8 @@ def test_integration_overwrite_controls_output_reuse(
             "game_event_type": ["PASS"],
             "possession_event_type": ["PA"],
             "successful_pass_or_cross": [True],
+            "initialnonevent": [False],
+            "nonevent": [False],
         }
     ).write_parquet(events_dir / "101.parquet")
     target = Path("data/integrated/gradient_sports/101.parquet")
@@ -85,7 +90,9 @@ def test_integration_overwrite_controls_output_reuse(
     else:
         output = pl.read_parquet(target)
         assert output.height == 2
-        assert set(output.columns) == {*KEEP_EVENT_COLUMNS, "framenum"}
+        assert set(output.columns) == {
+            *KEEP_EVENT_COLUMNS, *TRACKING_ELIGIBILITY_COLUMNS, "framenum",
+        }
         annotations = output.select("framenum", "player_id", "event_number")
         assert annotations.rows() == [
             (10, 11, 1), (20, None, None)

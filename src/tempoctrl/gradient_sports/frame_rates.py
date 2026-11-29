@@ -28,7 +28,7 @@ class GameFrameRate:
 
 
 def _validate_frame_rate_spec(frame_rate: FrameRateSpec) -> None:
-    """Validate a shared rate or a complete per-game rate mapping."""
+    """Require finite positive rates and reject Boolean values."""
     rates = (
         tuple(frame_rate.values())
         if isinstance(frame_rate, Mapping)
@@ -36,9 +36,13 @@ def _validate_frame_rate_spec(frame_rate: FrameRateSpec) -> None:
     )
     if not rates:
         raise ValueError("frame_rate mapping cannot be empty.")
-    if any(not math.isfinite(rate) or rate <= 0 for rate in rates):
+    if any(
+        isinstance(rate, bool) or not math.isfinite(rate) or rate <= 0
+        for rate in rates
+    ):
         raise ValueError(
-            "frame_rate values must be finite and greater than 0."
+            "frame_rate values must be finite and greater than 0; "
+            "Boolean values are not allowed."
         )
 
 
@@ -118,7 +122,9 @@ def resolve_gradient_sports_frame_rates(
     Match IDs come from integrated parquet filenames. This avoids
     scanning tracking rows merely to discover which games are present.
     A matching JSON file supplies ``fps``; a missing file uses the
-    configured global default.
+    configured global default. Directory discovery ignores non-files.
+    Reject repeated numeric match IDs, including repeated paths and
+    alternative filename spellings, before reading metadata.
 
     Args:
         match_dir: One or more ``<game_id>.parquet`` files, or a
@@ -130,8 +136,10 @@ def resolve_gradient_sports_frame_rates(
         Sorted frame-rate resolutions, one per integrated match.
 
     Raises:
-        FileNotFoundError: If the match path or parquet files are missing.
-        ValueError: If filenames or existing metadata are invalid.
+        FileNotFoundError: If the match path or Parquet files are
+            missing.
+        ValueError: If match IDs repeat, filenames are nonnumeric, or
+            existing metadata are invalid.
 
     """
     _validate_frame_rate_spec(default_frame_rate)
@@ -144,7 +152,10 @@ def resolve_gradient_sports_frame_rates(
                 )
             match_files = [integrated_path]
         elif integrated_path.is_dir():
-            match_files = sorted(integrated_path.glob("*.parquet"))
+            match_files = sorted(
+                path for path in integrated_path.glob("*.parquet")
+                if path.is_file()
+            )
         else:
             raise FileNotFoundError(
                 f"Integrated match path does not exist: {integrated_path}"
@@ -170,8 +181,7 @@ def resolve_gradient_sports_frame_rates(
             f"No integrated match parquet files found in: {match_dir}"
         )
 
-    metadata_directory = Path(metadata_dir)
-    resolutions: list[GameFrameRate] = []
+    paths_by_game_id: dict[int, Path] = {}
     for match_path in match_files:
         try:
             game_id = int(match_path.stem)
@@ -180,7 +190,16 @@ def resolve_gradient_sports_frame_rates(
                 "Integrated match filenames must be numeric game IDs: "
                 f"{match_path.name}."
             ) from error
+        if game_id in paths_by_game_id:
+            raise ValueError(
+                f"Duplicate integrated match ID {game_id}: "
+                f"{paths_by_game_id[game_id]} and {match_path}"
+            )
+        paths_by_game_id[game_id] = match_path
 
+    metadata_directory = Path(metadata_dir)
+    resolutions: list[GameFrameRate] = []
+    for game_id in paths_by_game_id:
         metadata_path = metadata_directory / f"{game_id}.json"
         if metadata_path.is_file():
             frame_rate = _read_metadata_frame_rate(
